@@ -189,11 +189,6 @@ pub async fn create_event(
     let current_branch: Uuid = asset.get("branch_id");
     let current_location: Option<Uuid> = asset.get("location_id");
     let current_status: String = asset.get("status");
-    if current_status == "retired" && i.event_type != "reversal" {
-        return Err(ApiError::Validation(
-            "retired assets cannot receive new lifecycle events".into(),
-        ));
-    }
     if let Some(existing) = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,created_by,created_at,posted_by,posted_at,before_snapshot,after_snapshot,amount,proceeds,disposal_percent,destination_branch_id,destination_location_id,reversal_of,accounting_period_id FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND idempotency_key=$2")
         .bind(entity).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {
         let existing_asset: Uuid = existing.get("asset_id");
@@ -219,6 +214,11 @@ pub async fn create_event(
         return Ok(Json(view));
     }
 
+    if current_status == "retired" && i.event_type != "reversal" {
+        return Err(ApiError::Validation(
+            "retired assets cannot receive new lifecycle events".into(),
+        ));
+    }
     let period: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2 AND status='open' AND $3 BETWEEN starts_on AND ends_on)")
         .bind(i.accounting_period_id).bind(entity).bind(i.effective_date).fetch_one(&mut *tx).await?;
     if !period {
