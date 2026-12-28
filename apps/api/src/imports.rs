@@ -283,6 +283,9 @@ pub async fn confirm_assets(
     let mut tx = s.pool.begin().await?;
     let batch=sqlx::query("SELECT legal_entity_id,status,created_count,skipped_count,rejected_count FROM asset_import_batches WHERE id=$1 AND uploaded_by=$2 FOR UPDATE").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     let entity: Uuid = batch.get("legal_entity_id");
+    let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)")
+        .bind(actor.id).bind(entity).fetch_one(&mut *tx).await?;
+    if !allowed { return Err(ApiError::Forbidden); }
     let status: String = batch.get("status");
     if status == "completed" {
         return Ok(Json(ImportSummary {
