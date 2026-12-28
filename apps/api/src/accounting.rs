@@ -188,7 +188,7 @@ fn schedule(c: &CalcInput) -> Vec<ScheduleLine> {
             .checked_add_months(chrono::Months::new(c.useful_life_months as u32))
             .unwrap();
         let mut period = month_start(c.in_service_date);
-        while period <= month_start(end) {
+        while period < end {
             let next = add_month(period, 1);
             let active_start = if period < c.in_service_date {
                 c.in_service_date
@@ -200,7 +200,7 @@ fn schedule(c: &CalcInput) -> Vec<ScheduleLine> {
             let days = (next - period).num_days();
             let mut amount = (monthly * Decimal::from(active_days) / Decimal::from(days))
                 .round_dp(c.rounding_scale as u32);
-            if next > month_start(end) {
+            if next >= end {
                 amount = (basis - accumulated).max(Decimal::ZERO);
             }
             accumulated += amount;
@@ -265,17 +265,16 @@ pub async fn preview_run(
     }
     let mut tx = s.pool.begin().await?;
     let lock_key = format!(
-        "{}:{}:{}:{}",
+        "{}:{}:{}",
         i.accounting_book_id,
         i.accounting_period_id,
-        u.id,
         i.idempotency_key.trim()
     );
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(lock_key)
         .execute(&mut *tx)
         .await?;
-    let scope=sqlx::query_as::<_,(Uuid,String,NaiveDate,NaiveDate,String)>("SELECT b.legal_entity_id,b.currency,p.starts_on,p.ends_on,b.currency FROM accounting_books b JOIN accounting_periods p ON p.id=$2 AND p.legal_entity_id=b.legal_entity_id JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND ue.user_id=$3 AND b.is_active AND p.status='open'").bind(i.accounting_book_id).bind(i.accounting_period_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+    let scope=sqlx::query_as::<_,(Uuid,String,NaiveDate,NaiveDate)>("SELECT b.legal_entity_id,b.currency,p.starts_on,p.ends_on FROM accounting_books b JOIN accounting_periods p ON p.id=$2 AND p.legal_entity_id=b.legal_entity_id JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND ue.user_id=$3 AND b.is_active AND p.status='open'").bind(i.accounting_book_id).bind(i.accounting_period_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     if let Some((id,status))=sqlx::query_as::<_,(Uuid,String)>("SELECT id,status FROM depreciation_runs WHERE legal_entity_id=$1 AND accounting_book_id=$2 AND accounting_period_id=$3 AND idempotency_key=$4").bind(scope.0).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {let out=load_preview(&mut tx,id,status,scope.1).await?;tx.commit().await?;return Ok(Json(out));}
     let inputs=sqlx::query_as::<_,CalcInput>("SELECT ab.asset_id,ab.policy_id,ab.acquisition_cost,ab.residual_value,ab.useful_life_months,ab.in_service_date,dp.convention,dp.rounding_scale FROM asset_book_balances ab JOIN depreciation_policies dp ON dp.id=ab.policy_id WHERE ab.accounting_book_id=$1 AND dp.effective_from<=$2 ORDER BY ab.asset_id").bind(i.accounting_book_id).bind(scope.2).fetch_all(&mut *tx).await?;
     let mut lines = Vec::new();
@@ -347,15 +346,15 @@ pub async fn post_run(
     let u = require_permission(&s, &h, Some("accounting:write")).await?;
     let mut tx = s.pool.begin().await?;
     let run=sqlx::query_as::<_,(Uuid,Uuid,String,String)>("SELECT r.legal_entity_id,r.accounting_period_id,r.status,r.idempotency_key FROM depreciation_runs r JOIN user_legal_entities ue ON ue.legal_entity_id=r.legal_entity_id WHERE r.id=$1 AND ue.user_id=$2 FOR UPDATE").bind(run_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+    if run.3 != i.idempotency_key {
+        return Err(ApiError::Validation(
+            "idempotency key does not match preview".into(),
+        ));
+    }
     if run.2 == "posted" {
         tx.commit().await?;
         return Ok(Json(
             json!({"run_id":run_id,"status":"posted","idempotent":true}),
-        ));
-    }
-    if run.3 != i.idempotency_key {
-        return Err(ApiError::Validation(
-            "idempotency key does not match preview".into(),
         ));
     }
     let period_status: String =
