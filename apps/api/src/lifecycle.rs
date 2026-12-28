@@ -480,3 +480,103 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+    use axum::http::header;
+    use chrono::{NaiveDate, Utc};
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn transfer_is_atomic_auditable_and_reversible(pool: PgPool) {
+        let user: Uuid = sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES('lifecycle_transfer_test','unused') RETURNING id")
+            .fetch_one(&pool).await.unwrap();
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user).bind(role).execute(&pool).await.unwrap();
+        let entity: Uuid = sqlx::query_scalar("INSERT INTO legal_entities(code,name) VALUES('LIFE1','Lifecycle Entity') RETURNING id")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(user).bind(entity).execute(&pool).await.unwrap();
+        let source: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'SRC','Source') RETURNING id")
+            .bind(entity).fetch_one(&pool).await.unwrap();
+        let destination: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'DST','Destination') RETURNING id")
+            .bind(entity).fetch_one(&pool).await.unwrap();
+        let foreign_entity: Uuid = sqlx::query_scalar("INSERT INTO legal_entities(code,name) VALUES('LIFE2','Foreign Entity') RETURNING id")
+            .fetch_one(&pool).await.unwrap();
+        let foreign_branch: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'BAD','Foreign') RETURNING id")
+            .bind(foreign_entity).fetch_one(&pool).await.unwrap();
+        let period: Uuid = sqlx::query_scalar("INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2025','2025-01-01','2025-12-31') RETURNING id")
+            .bind(entity).fetch_one(&pool).await.unwrap();
+        let category: Uuid = sqlx::query_scalar("INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'IT','IT Equipment',48) RETURNING id")
+            .bind(entity).fetch_one(&pool).await.unwrap();
+        let asset: Uuid = sqlx::query_scalar("INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'LIFE-001','Laptop','2025-01-01','2025-01-01',1200,0,48,$4) RETURNING id")
+            .bind(entity).bind(category).bind(source).bind(user).fetch_one(&pool).await.unwrap();
+        let book: Uuid = sqlx::query_scalar("INSERT INTO accounting_books(legal_entity_id,code,name,currency) VALUES($1,'FIN','Financial','YER') RETURNING id")
+            .bind(entity).fetch_one(&pool).await.unwrap();
+        let policy: Uuid = sqlx::query_scalar("INSERT INTO depreciation_policies(accounting_book_id,version,effective_from,created_by) VALUES($1,1,'2025-01-01',$2) RETURNING id")
+            .bind(book).bind(user).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO asset_book_balances(legal_entity_id,asset_id,accounting_book_id,policy_id,acquisition_cost,residual_value,useful_life_months,in_service_date) VALUES($1,$2,$3,$4,1200,0,48,'2025-01-01')")
+            .bind(entity).bind(asset).bind(book).bind(policy).execute(&pool).await.unwrap();
+
+        let token = "lifecycle-transfer-session";
+        let hash = Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(user).bind(hash).bind(Utc::now()+chrono::Duration::hours(1)).execute(&pool).await.unwrap();
+        let state = AppState { pool, cookie_secure: false, web_origin: "https://app.example".into() };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, format!("momken_session={token}").parse().unwrap());
+        headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+
+        let invalid = create_event(State(state.clone()), headers.clone(), Path(asset), Json(LifecycleInput {
+            event_type: "transfer".into(), accounting_period_id: period,
+            effective_date: NaiveDate::from_ymd_opt(2025, 2, 1).unwrap(),
+            idempotency_key: "invalid-destination".into(), reason: "test invalid branch".into(),
+            source_reference: None, amount: None, proceeds: None, disposal_percent: None,
+            destination_branch_id: Some(foreign_branch), destination_location_id: None, reversal_of: None,
+        })).await;
+        assert!(invalid.is_err());
+        let still_source: Uuid = sqlx::query_scalar("SELECT branch_id FROM assets WHERE id=$1").bind(asset).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(still_source, source);
+
+        let input = || LifecycleInput {
+            event_type: "transfer".into(), accounting_period_id: period,
+            effective_date: NaiveDate::from_ymd_opt(2025, 2, 1).unwrap(),
+            idempotency_key: "transfer-001".into(), reason: "Move to destination branch".into(),
+            source_reference: Some("MOVE-REQ-001".into()), amount: None, proceeds: None, disposal_percent: None,
+            destination_branch_id: Some(destination), destination_location_id: None, reversal_of: None,
+        };
+        let draft = create_event(State(state.clone()), headers.clone(), Path(asset), Json(input())).await.unwrap().0;
+        assert_eq!(draft.status, "draft");
+        let still_source: Uuid = sqlx::query_scalar("SELECT branch_id FROM assets WHERE id=$1").bind(asset).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(still_source, source);
+        let duplicate = create_event(State(state.clone()), headers.clone(), Path(asset), Json(input())).await.unwrap().0;
+        assert_eq!(duplicate.id, draft.id);
+
+        let posted = post_event(State(state.clone()), headers.clone(), Path(draft.id)).await.unwrap().0;
+        assert_eq!(posted.status, "posted");
+        let moved: Uuid = sqlx::query_scalar("SELECT branch_id FROM assets WHERE id=$1").bind(asset).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(moved, destination);
+        let entry_cost: Decimal = sqlx::query_scalar("SELECT cost_after FROM asset_lifecycle_book_entries WHERE event_id=$1 AND accounting_book_id=$2")
+            .bind(draft.id).bind(book).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(entry_cost, Decimal::from(1200));
+        assert!(sqlx::query("UPDATE asset_lifecycle_events SET reason='tampered' WHERE id=$1").bind(draft.id).execute(&state.pool).await.is_err());
+
+        let reversal = create_event(State(state.clone()), headers.clone(), Path(asset), Json(LifecycleInput {
+            event_type: "reversal".into(), accounting_period_id: period,
+            effective_date: NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+            idempotency_key: "reverse-transfer-001".into(), reason: "Reverse erroneous transfer".into(),
+            source_reference: Some("CORR-001".into()), amount: None, proceeds: None, disposal_percent: None,
+            destination_branch_id: None, destination_location_id: None, reversal_of: Some(draft.id),
+        })).await.unwrap().0;
+        post_event(State(state.clone()), headers.clone(), Path(reversal.id)).await.unwrap();
+        let restored: Uuid = sqlx::query_scalar("SELECT branch_id FROM assets WHERE id=$1").bind(asset).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(restored, source);
+        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM asset_lifecycle_events WHERE asset_id=$1").bind(asset).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(event_count, 2);
+    }
+}
