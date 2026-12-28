@@ -110,7 +110,7 @@ pub async fn create_event(
     let current_branch: Uuid = asset.get("branch_id");
     let current_location: Option<Uuid> = asset.get("location_id");
     let current_status: String = asset.get("status");
-    if current_status == "retired" {
+    if current_status == "retired" && i.event_type != "reversal" {
         return Err(ApiError::Validation("retired assets cannot receive new lifecycle events".into()));
     }
     let period: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2 AND status='open' AND $3 BETWEEN starts_on AND ends_on)")
@@ -207,9 +207,14 @@ pub async fn post_event(
         tx.commit().await?;
         return Ok(Json(view));
     }
-    let period_open: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2 AND status='open' AND $3 BETWEEN starts_on AND ends_on FOR UPDATE)")
-        .bind(period_id).bind(entity).bind(effective_date).fetch_one(&mut *tx).await?;
-    if !period_open { return Err(ApiError::Validation("accounting period is closed or does not contain the effective date".into())); }
+    let period = sqlx::query("SELECT starts_on,ends_on,status FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2 FOR UPDATE")
+        .bind(period_id).bind(entity).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+    let period_start: NaiveDate = period.get("starts_on");
+    let period_end: NaiveDate = period.get("ends_on");
+    let period_status: String = period.get("status");
+    if period_status != "open" || effective_date < period_start || effective_date > period_end {
+        return Err(ApiError::Validation("accounting period is closed or does not contain the effective date".into()));
+    }
     let asset = sqlx::query("SELECT branch_id,location_id,status FROM assets WHERE id=$1 AND legal_entity_id=$2 FOR UPDATE")
         .bind(asset_id).bind(entity).fetch_one(&mut *tx).await?;
     let current_branch: Uuid = asset.get("branch_id");
@@ -235,10 +240,10 @@ pub async fn post_event(
             let cost_after = row.get::<Decimal,_>("cost_before");
             let accum_before: Decimal = row.get("accumulated_depreciation_after");
             let accum_after = row.get::<Decimal,_>("accumulated_depreciation_before");
-            entries.push((book,cost_before,cost_delta,cost_after,accum_before,accum_delta,accum_after,json!({"reversal_of":reversal_of,"reversed_snapshot":row.get::<Value,_>("snapshot"),"proceeds_delta":proceeds_delta.to_string(),"carrying_value_delta":carrying_delta.to_string()})));
+            entries.push((book,cost_before,cost_delta,cost_after,accum_before,accum_delta,accum_after,json!({"reversal_of":reversal_of,"reversed_snapshot":row.get::<Value,_>("snapshot"),"proceeds":proceeds_delta.to_string(),"carrying_value_delta":carrying_delta.to_string()})));
         }
     } else {
-        let balances = sqlx::query("SELECT ab.accounting_book_id,ab.acquisition_cost,ab.residual_value,COALESCE((SELECT l.closing_accumulated_depreciation FROM depreciation_run_lines l JOIN depreciation_runs r ON r.id=l.run_id WHERE l.asset_id=ab.asset_id AND l.accounting_book_id=ab.accounting_book_id AND r.status='posted' AND r.period_end < $2 ORDER BY r.period_end DESC LIMIT 1),0) AS accumulated FROM asset_book_balances ab WHERE ab.asset_id=$1 ORDER BY ab.accounting_book_id FOR UPDATE")
+        let balances = sqlx::query("SELECT ab.accounting_book_id,ab.residual_value,ab.acquisition_cost + COALESCE((SELECT SUM(le.cost_delta) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=ab.asset_id AND le.accounting_book_id=ab.accounting_book_id AND e.status='posted' AND e.effective_date <= $2),0) AS acquisition_cost,COALESCE((SELECT l.closing_accumulated_depreciation FROM depreciation_run_lines l JOIN depreciation_runs r ON r.id=l.run_id JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE l.asset_id=ab.asset_id AND l.accounting_book_id=ab.accounting_book_id AND r.status='posted' AND p.ends_on < $2 ORDER BY p.ends_on DESC LIMIT 1),0) + COALESCE((SELECT SUM(le.accumulated_depreciation_delta) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=ab.asset_id AND le.accounting_book_id=ab.accounting_book_id AND e.status='posted' AND e.effective_date <= $2 AND e.effective_date > COALESCE((SELECT MAX(p.ends_on) FROM depreciation_runs r JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE r.status='posted' AND r.accounting_book_id=ab.accounting_book_id AND p.ends_on < $2),DATE '0001-01-01')),0) AS accumulated FROM asset_book_balances ab WHERE ab.asset_id=$1 ORDER BY ab.accounting_book_id FOR UPDATE")
             .bind(asset_id).bind(effective_date).fetch_all(&mut *tx).await?;
         for row in balances {
             let book: Uuid = row.get("accounting_book_id");
@@ -272,7 +277,7 @@ pub async fn post_event(
             entries.push((book,cost,cost_delta,cost_after,accumulated,accum_delta,accum_after,snapshot));
         }
     }
-    if !["transfer"].contains(&event_type.as_str()) && entries.is_empty() {
+    if event_type != "transfer" && event_type != "reversal" && entries.is_empty() {
         return Err(ApiError::Validation("the asset has no accounting-book balances; create book balances before posting this lifecycle event".into()));
     }
     for (book,cost_before,cost_delta,cost_after,accum_before,accum_delta,accum_after,snapshot) in entries {
