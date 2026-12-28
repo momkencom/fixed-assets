@@ -151,3 +151,47 @@ $$;
 CREATE TRIGGER depreciation_run_lines_immutable_after_post
 BEFORE INSERT OR UPDATE OR DELETE ON depreciation_run_lines
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_line_mutation();
+
+
+-- Versioned policies are append-only; corrections require a new version.
+CREATE FUNCTION prevent_depreciation_policy_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'depreciation policies are versioned and immutable';
+END;
+$$;
+CREATE TRIGGER depreciation_policies_immutable
+BEFORE UPDATE OR DELETE ON depreciation_policies
+FOR EACH ROW EXECUTE FUNCTION prevent_depreciation_policy_mutation();
+
+-- Once a book has posted depreciation for an asset, its historical basis is frozen.
+CREATE FUNCTION prevent_posted_asset_book_balance_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE target_book UUID;
+DECLARE target_asset UUID;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    target_book := OLD.accounting_book_id;
+    target_asset := OLD.asset_id;
+  ELSE
+    target_book := NEW.accounting_book_id;
+    target_asset := NEW.asset_id;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM depreciation_runs r
+    JOIN depreciation_run_lines l ON l.run_id = r.id
+    WHERE r.accounting_book_id = target_book
+      AND l.asset_id = target_asset
+      AND r.status = 'posted'
+  ) THEN
+    RAISE EXCEPTION 'asset book balance is locked by posted depreciation';
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER asset_book_balances_locked_after_post
+BEFORE UPDATE OR DELETE ON asset_book_balances
+FOR EACH ROW EXECUTE FUNCTION prevent_posted_asset_book_balance_mutation();
