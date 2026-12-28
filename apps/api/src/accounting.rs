@@ -274,6 +274,11 @@ pub async fn preview_run(
         ));
     }
     let mut tx = s.pool.begin().await?;
+    let lock_key = format!("{}:{}:{}:{}", i.accounting_book_id, i.accounting_period_id, u.id, i.idempotency_key.trim());
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut *tx)
+        .await?;
     let scope=sqlx::query_as::<_,(Uuid,String,NaiveDate,NaiveDate,String)>("SELECT b.legal_entity_id,b.currency,p.starts_on,p.ends_on,b.currency FROM accounting_books b JOIN accounting_periods p ON p.id=$2 AND p.legal_entity_id=b.legal_entity_id JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND ue.user_id=$3 AND b.is_active AND p.status='open'").bind(i.accounting_book_id).bind(i.accounting_period_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     if let Some((id,status))=sqlx::query_as::<_,(Uuid,String)>("SELECT id,status FROM depreciation_runs WHERE legal_entity_id=$1 AND accounting_book_id=$2 AND accounting_period_id=$3 AND idempotency_key=$4").bind(scope.0).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {let out=load_preview(&mut tx,id,status,scope.1).await?;tx.commit().await?;return Ok(Json(out));}
     let inputs=sqlx::query_as::<_,CalcInput>("SELECT ab.asset_id,ab.policy_id,ab.acquisition_cost,ab.residual_value,ab.useful_life_months,ab.in_service_date,dp.convention,dp.rounding_scale FROM asset_book_balances ab JOIN depreciation_policies dp ON dp.id=ab.policy_id WHERE ab.accounting_book_id=$1 AND dp.effective_from<=$2 ORDER BY ab.asset_id").bind(i.accounting_book_id).bind(scope.2).fetch_all(&mut *tx).await?;
@@ -304,7 +309,7 @@ pub async fn preview_run(
     let snapshot = json!({"period_start":scope.2,"period_end":scope.3,"book_id":i.accounting_book_id,"lines":lines.iter().map(|x|json!({"asset_id":x.0,"policy_id":x.1,"amount":x.2.to_string(),"opening_accumulated":x.3.to_string(),"closing_accumulated":x.4.to_string(),"calculation":x.5})).collect::<Vec<_>>()});
     let run_id:Uuid=sqlx::query_scalar("INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,currency,total_depreciation,asset_count,snapshot,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id").bind(scope.0).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.idempotency_key.trim()).bind(&scope.1).bind(total).bind(lines.len() as i32).bind(snapshot).bind(u.id).fetch_one(&mut *tx).await?;
     for (asset_id, policy_id, amount, opening, closing, calc) in lines {
-        sqlx::query("INSERT INTO depreciation_run_lines(run_id,accounting_book_id,asset_id,policy_id,period_start,period_end,opening_accumulated_depreciation,depreciation_amount,closing_accumulated_depreciation,calculation_snapshot) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)").bind(run_id).bind(i.accounting_book_id).bind(asset_id).bind(policy_id).bind(scope.2).bind(scope.3).bind(opening).bind(amount).bind(closing).bind(calc).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO depreciation_run_lines(run_id,accounting_book_id,legal_entity_id,asset_id,policy_id,period_start,period_end,opening_accumulated_depreciation,depreciation_amount,closing_accumulated_depreciation,calculation_snapshot) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)").bind(run_id).bind(i.accounting_book_id).bind(scope.0).bind(asset_id).bind(policy_id).bind(scope.2).bind(scope.3).bind(opening).bind(amount).bind(closing).bind(calc).execute(&mut *tx).await?;
     }
     let out = load_preview(&mut tx, run_id, "previewed".into(), scope.1).await?;
     tx.commit().await?;
@@ -411,6 +416,18 @@ mod tests {
         let s = schedule(&c);
         assert!(s.iter().all(|x| x.depreciation == Decimal::ZERO));
     }
+    #[test]
+    fn daily_prorata_handles_leap_year_february_without_exceeding_basis() {
+        let mut c = sample("daily_prorata");
+        c.in_service_date = NaiveDate::from_ymd_opt(2024, 2, 1).unwrap();
+        c.useful_life_months = 12;
+        let rows = schedule(&c);
+        let total: Decimal = rows.iter().map(|x| x.depreciation).sum();
+        assert_eq!(total, Decimal::from(1200));
+        assert!(rows.iter().all(|x| x.depreciation >= Decimal::ZERO));
+        assert!(rows.last().unwrap().net_book_value >= c.residual_value);
+    }
+
     #[test]
     fn final_period_adjustment_absorbs_rounding_residue() {
         let mut c = sample("full_month");
