@@ -536,6 +536,29 @@ mod database_tests {
             cookie_secure: false,
             web_origin: "https://app.example".into(),
         };
+        let auditor: Uuid = sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES('inventory_readonly_test','unused') RETURNING id")
+            .fetch_one(&state.pool).await.unwrap();
+        let auditor_role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='auditor'")
+            .fetch_one(&state.pool).await.unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(auditor).bind(auditor_role).execute(&state.pool).await.unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(auditor).bind(entity).execute(&state.pool).await.unwrap();
+        let auditor_token = "inventory-auditor-session";
+        let auditor_hash = Sha256::digest(auditor_token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(auditor).bind(auditor_hash).bind(Utc::now()+chrono::Duration::hours(1))
+            .execute(&state.pool).await.unwrap();
+        let mut auditor_headers = HeaderMap::new();
+        auditor_headers.insert(header::COOKIE,format!("momken_session={auditor_token}").parse().unwrap());
+        auditor_headers.insert(header::ORIGIN,"https://app.example".parse().unwrap());
+        assert!(assign_custody(State(state.clone()),auditor_headers.clone(),Path(asset),Json(CustodyInput{
+            legal_entity_id:entity,custodian_user_id:Some(user),effective_date:NaiveDate::from_ymd_opt(2025,2,1).unwrap(),
+            reason:"Unauthorized attempt".into(),evidence_reference:None
+        })).await.is_err());
+        assert!(create_campaign(State(state.clone()),auditor_headers,Json(CampaignInput{
+            legal_entity_id:entity,code:"READONLY".into(),name:"Must be denied".into(),branch_id:branch,location_id:None,category_id:None
+        })).await.is_err());
 
         let custody = assign_custody(
             State(state.clone()),
