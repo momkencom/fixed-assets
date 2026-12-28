@@ -5,7 +5,7 @@ An independent enterprise fixed-asset management platform focused on controlled 
 ## Delivery status
 
 - [x] Product and architecture specifications.
-- [x] Issue #2 foundation: Rust API, PostgreSQL schema, Argon2id authentication, hashed sessions, RBAC, entity-scoped organization access, Arabic-first React shell and CI workflow.
+- [ ] Issue #2 foundation implementation in review: Rust API, PostgreSQL schema, Argon2id authentication, hashed sessions, RBAC, entity-scoped organization access and Arabic-first React shell.
 - [ ] Asset register and opening imports (#3).
 - [ ] Accounting books and depreciation engine (#4).
 - [ ] Asset lifecycle (#5).
@@ -46,6 +46,6 @@ Administration endpoints require an active session and explicit permission. Defa
 
 ## Security and readiness
 
-Passwords use Argon2id. Random session tokens are stored only as SHA-256 hashes. Cookies are HttpOnly and SameSite=Lax; enable `COOKIE_SECURE=true` behind HTTPS. Mutating endpoints reject a supplied Origin that differs from `WEB_ORIGIN`. Configure CORS narrowly. Before production, add rate limiting, CSRF protection for all deployment topologies, password reset/rotation, backup/restore drills and an independent security review.
+Passwords use Argon2id. Random session tokens are stored only as SHA-256 hashes. Cookies are HttpOnly and SameSite=Lax; enable `COOKIE_SECURE=true` behind HTTPS. Mutating endpoints require the configured `Origin` header. Configure CORS narrowly. Before production, add rate limiting, password reset/rotation, session revocation UI, backup/restore drills and an independent security review.
 
 This foundation is not a production-ready accounting system. No IFRS or local tax compliance is claimed.
