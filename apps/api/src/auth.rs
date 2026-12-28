@@ -9,9 +9,8 @@ use uuid::Uuid;
 #[derive(Serialize)]pub struct UserView{pub id:Uuid,pub username:String,pub permissions:Vec<String>}
 #[derive(Clone)]pub struct AuthUser{pub id:Uuid,pub username:String,pub permissions:Vec<String>}
 pub fn ensure_origin(headers:&HeaderMap,expected:&str)->Result<(),ApiError>{
- if let Some(origin)=headers.get(header::ORIGIN){
-  if origin.to_str().map_err(|_|ApiError::Forbidden)?!=expected{return Err(ApiError::Forbidden)}
- }
+ let origin=headers.get(header::ORIGIN).ok_or(ApiError::Forbidden)?;
+ if origin.to_str().map_err(|_|ApiError::Forbidden)?!=expected{return Err(ApiError::Forbidden)}
  Ok(())
 }
 pub async fn login(State(s):State<AppState>,h:HeaderMap,Json(i):Json<LoginInput>)->Result<impl IntoResponse,ApiError>{
@@ -50,4 +49,5 @@ fn digest(t:&str)->String{Sha256::digest(t.as_bytes()).iter().map(|b|format!("{b
  #[test]fn cookie_parser_selects_only_session_cookie(){let mut h=HeaderMap::new();h.insert(header::COOKIE,"theme=dark; momken_session=abc; lang=ar".parse().unwrap());assert_eq!(session_token(&h),Some("abc"));}
  #[test]fn rejects_untrusted_origin(){let mut h=HeaderMap::new();h.insert(header::ORIGIN,"https://evil.example".parse().unwrap());assert!(ensure_origin(&h,"https://app.example").is_err());}
  #[test]fn accepts_configured_origin(){let mut h=HeaderMap::new();h.insert(header::ORIGIN,"https://app.example".parse().unwrap());assert!(ensure_origin(&h,"https://app.example").is_ok());}
+ #[test]fn rejects_missing_origin(){let h=HeaderMap::new();assert!(ensure_origin(&h,"https://app.example").is_err());}
 }
