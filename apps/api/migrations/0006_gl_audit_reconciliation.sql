@@ -147,6 +147,16 @@ CREATE TABLE reconciliation_lines (
  UNIQUE(run_id,account_id)
 );
 
+ALTER TABLE inventory_discrepancies ADD CONSTRAINT inventory_discrepancies_id_entity_unique UNIQUE(id,legal_entity_id);
+ALTER TABLE inventory_discrepancy_resolutions ADD COLUMN legal_entity_id UUID;
+UPDATE inventory_discrepancy_resolutions r SET legal_entity_id=d.legal_entity_id
+FROM inventory_discrepancies d WHERE d.id=r.discrepancy_id;
+ALTER TABLE inventory_discrepancy_resolutions ALTER COLUMN legal_entity_id SET NOT NULL;
+ALTER TABLE inventory_discrepancy_resolutions
+ ADD CONSTRAINT inventory_resolution_discrepancy_scope_fk
+ FOREIGN KEY(discrepancy_id,legal_entity_id) REFERENCES inventory_discrepancies(id,legal_entity_id) ON DELETE RESTRICT,
+ ADD CONSTRAINT inventory_resolution_entity_fk FOREIGN KEY(legal_entity_id) REFERENCES legal_entities(id) ON DELETE RESTRICT;
+
 CREATE TABLE audit_events (
  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
  legal_entity_id UUID NOT NULL REFERENCES legal_entities(id) ON DELETE RESTRICT,
