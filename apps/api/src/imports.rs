@@ -118,3 +118,11 @@ pub async fn confirm_assets(State(s):State<AppState>,h:HeaderMap,Path(id):Path<U
  tx.commit().await?;
  Ok(Json(ImportSummary{batch_id:id,status:"completed".into(),created_count:created,skipped_count:skipped,rejected_count:rejected}))
 }
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test] fn parses_csv_headers_and_rows(){let bytes=b"asset_tag,name\nFA-1,Generator\n";let rows=parse_file("opening.csv",bytes).unwrap();assert_eq!(rows.len(),2);assert_eq!(rows[1][0],"FA-1");}
+ #[test] fn rejects_unsupported_import_extension(){assert!(parse_file("opening.txt",b"a\nb").is_err());}
+ #[test] fn rejects_invalid_csv_records(){let bytes=b"asset_tag,name\nFA-1\n";assert!(parse_file("opening.csv",bytes).is_err());}
+}
