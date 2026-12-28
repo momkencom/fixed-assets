@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod error;
 mod imports;
+mod lifecycle;
 mod organization;
 mod users;
 use axum::{
@@ -54,6 +55,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(assets::list_assets).post(assets::create_asset),
         )
         .route("/api/assets/{id}", axum::routing::put(assets::update_asset))
+        .route(
+            "/api/assets/{id}/lifecycle-events",
+            get(lifecycle::list_asset_events).post(lifecycle::create_event),
+        )
+        .route(
+            "/api/lifecycle-events/{id}/post",
+            post(lifecycle::post_event),
+        )
         .route(
             "/api/asset-categories",
             get(assets::list_categories).post(assets::create_category),
