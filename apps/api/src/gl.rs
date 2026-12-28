@@ -261,15 +261,19 @@ pub async fn reconcile_gl(State(s):State<AppState>,h:HeaderMap,Json(i):Json<Reco
  let gl=sqlx::query("SELECT account_id,debit_balance-credit_balance AS balance FROM gl_balance_import_lines WHERE import_id=$1").bind(i.gl_import_id).fetch_all(&mut *tx).await?;
  for row in gl{let account:Uuid=row.get("account_id");let value:Decimal=row.get("balance");let entry=balances.entry(account).or_insert((Decimal::ZERO,Decimal::ZERO,json!([])));entry.1=value;}
  let mut matched=0i32;let mut unmatched=0i32;let mut total_difference=Decimal::ZERO;
- let run_id:Uuid=sqlx::query_scalar("INSERT INTO reconciliation_runs(legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,created_by) VALUES($1,$2,$3,$4,$5) RETURNING id")
-  .bind(entity).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.gl_import_id).bind(actor.id).fetch_one(&mut *tx).await?;
+ for (subledger,gl_balance,_) in balances.values(){
+  let difference=*subledger-*gl_balance;
+  if difference==Decimal::ZERO{matched+=1;}else{unmatched+=1;total_difference+=difference.abs();}
+ }
+ let run_id:Uuid=sqlx::query_scalar("INSERT INTO reconciliation_runs(legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,matched_count,unmatched_count,total_difference,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id")
+  .bind(entity).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.gl_import_id).bind(matched).bind(unmatched).bind(total_difference).bind(actor.id).fetch_one(&mut *tx).await?;
  for (account,(subledger,gl_balance,refs)) in balances{
-  let difference=subledger-gl_balance;let status=if difference==Decimal::ZERO{matched+=1;"matched"}else{unmatched+=1;total_difference+=difference.abs();"unmatched"};
+  let difference=subledger-gl_balance;let status=if difference==Decimal::ZERO{"matched"}else{"unmatched"};
   sqlx::query("INSERT INTO reconciliation_lines(run_id,legal_entity_id,account_id,currency,subledger_balance,gl_balance,difference,status,source_references) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
    .bind(run_id).bind(entity).bind(account).bind(&currency).bind(subledger).bind(gl_balance).bind(difference).bind(status).bind(refs).execute(&mut *tx).await?;
  }
- let run=sqlx::query_as::<_,ReconciliationRun>("UPDATE reconciliation_runs SET matched_count=$2,unmatched_count=$3,total_difference=$4 WHERE id=$1 RETURNING id,legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,status,matched_count,unmatched_count,total_difference,created_at")
-  .bind(run_id).bind(matched).bind(unmatched).bind(total_difference).fetch_one(&mut *tx).await?;
+ let run=sqlx::query_as::<_,ReconciliationRun>("SELECT id,legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,status,matched_count,unmatched_count,total_difference,created_at FROM reconciliation_runs WHERE id=$1")
+  .bind(run_id).fetch_one(&mut *tx).await?;
  let lines=sqlx::query_as::<_,ReconciliationLine>("SELECT id,run_id,account_id,currency,subledger_balance,gl_balance,difference,status,source_references FROM reconciliation_lines WHERE run_id=$1 ORDER BY account_id").bind(run_id).fetch_all(&mut *tx).await?;
  tx.commit().await?;Ok(Json(ReconciliationView{run,lines}))
 }
