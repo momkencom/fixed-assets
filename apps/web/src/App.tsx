@@ -87,8 +87,7 @@ export default function App() {
     setPeriods([]);
   }
 
-  async function submitAction(event: FormEvent<HTMLFormElement>, action: () => Promise<void>) {
-    event.preventDefault();
+  async function runAction(action: () => Promise<void>) {
     setError("");
     setNotice("");
     try {
@@ -98,6 +97,11 @@ export default function App() {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("تعذر تنفيذ العملية", "The operation failed"));
     }
+  }
+
+  async function submitAction(event: FormEvent<HTMLFormElement>, action: () => Promise<void>) {
+    event.preventDefault();
+    await runAction(action);
   }
 
   const can = (permission: string) => Boolean(user?.permissions.includes(permission));
@@ -220,7 +224,7 @@ export default function App() {
           <div className="data-grid">
             <section className="data-card"><h2>{t("الكيانات القانونية", "Legal entities")}</h2>{entities.length ? entities.map(x => <div className="data-row" key={x.id}><b>{x.code}</b><span>{x.name}</span><small>{x.functional_currency}</small></div>) : <p>{t("لا توجد كيانات متاحة.", "No entities available.")}</p>}</section>
             <section className="data-card"><h2>{t("الفروع", "Branches")}</h2>{branches.length ? branches.map(x => <div className="data-row" key={x.id}><b>{x.code}</b><span>{x.name}</span></div>) : <p>{t("لا توجد فروع بعد.", "No branches yet.")}</p>}</section>
-            <section className="data-card"><h2>{t("الفترات المحاسبية", "Accounting periods")}</h2>{periods.length ? periods.map(x => <div className="data-row period-row" key={x.id}><span><b>{x.code}</b><small>{x.starts_on} — {x.ends_on}</small></span><span className={x.status === "closed" ? "status-closed" : "status-open"}>{x.status}</span>{x.status === "open" && can("periods:write") && <button className="text-button" onClick={() => submitAction({ preventDefault() {} } as FormEvent<HTMLFormElement>, async () => { await request(`/api/admin/accounting-periods/${x.id}/close`, { method: "POST" }); })}>{t("إغلاق", "Close")}</button>}</div>) : <p>{t("لا توجد فترات بعد.", "No periods yet.")}</p>}</section>
+            <section className="data-card"><h2>{t("الفترات المحاسبية", "Accounting periods")}</h2>{periods.length ? periods.map(x => <div className="data-row period-row" key={x.id}><span><b>{x.code}</b><small>{x.starts_on} — {x.ends_on}</small></span><span className={x.status === "closed" ? "status-closed" : "status-open"}>{x.status}</span>{x.status === "open" && can("periods:write") && <button className="text-button" onClick={() => void runAction(async () => { await request(`/api/admin/accounting-periods/${x.id}/close`, { method: "POST" }); })}>{t("إغلاق", "Close")}</button>}</div>) : <p>{t("لا توجد فترات بعد.", "No periods yet.")}</p>}</section>
           </div>
           <p className="permission-note">{t("الصلاحيات الفعلية لحسابك: ", "Your effective permissions: ")}{user.permissions.join("، ") || t("لا توجد صلاحيات", "No permissions")}</p>
         </section>
