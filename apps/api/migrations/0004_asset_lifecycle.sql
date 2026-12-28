@@ -105,12 +105,13 @@ FOR EACH ROW EXECUTE FUNCTION prevent_posted_lifecycle_entry_mutation();
 
 INSERT INTO permissions(name,description) VALUES
   ('lifecycle:read','View asset lifecycle history'),
-  ('lifecycle:write','Create and post asset lifecycle transactions')
+  ('lifecycle:write','Create asset lifecycle transaction drafts'),
+  ('lifecycle:approve','Approve and post asset lifecycle transactions')
 ON CONFLICT(name) DO NOTHING;
 INSERT INTO role_permissions(role_id,permission_id)
 SELECT r.id,p.id FROM roles r CROSS JOIN permissions p
 WHERE r.name IN ('administrator','asset_accountant')
-  AND p.name IN ('lifecycle:read','lifecycle:write')
+  AND p.name IN ('lifecycle:read','lifecycle:write','lifecycle:approve')
 ON CONFLICT DO NOTHING;
 INSERT INTO role_permissions(role_id,permission_id)
 SELECT r.id,p.id FROM roles r CROSS JOIN permissions p
