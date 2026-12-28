@@ -689,7 +689,7 @@ mod database_tests {
         .await
         .unwrap()
         .0;
-        post_event(State(state.clone()), headers.clone(), Path(reversal.id))
+        let _posted_reversal = post_event(State(state.clone()), headers.clone(), Path(reversal.id))
             .await
             .unwrap();
         let restored: Uuid = sqlx::query_scalar("SELECT branch_id FROM assets WHERE id=$1")
