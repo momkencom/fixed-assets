@@ -62,8 +62,14 @@ pub struct LifecycleEvent {
 
 fn decimal(value: Option<&str>, field: &str, default: Decimal) -> Result<Decimal, ApiError> {
     match value {
-        Some(v) => Decimal::from_str(v.trim())
-            .map_err(|_| ApiError::Validation(format!("{field} must be a decimal amount"))),
+        Some(v) => {
+            let parsed = Decimal::from_str(v.trim())
+                .map_err(|_| ApiError::Validation(format!("{field} must be a decimal amount")))?;
+            if parsed.scale() > 4 {
+                return Err(ApiError::Validation(format!("{field} supports at most four decimal places")));
+            }
+            Ok(parsed)
+        }
         None => Ok(default),
     }
 }
@@ -340,6 +346,7 @@ pub async fn post_event(
     let event_type: String = event.get("event_type");
     let status: String = event.get("status");
     let effective_date: NaiveDate = event.get("effective_date");
+    let created_at: DateTime<Utc> = event.get("created_at");
     let period_id: Uuid = event.get("accounting_period_id");
     let before: Value = event.get("before_snapshot");
     let after: Value = event.get("after_snapshot");
@@ -375,6 +382,21 @@ pub async fn post_event(
         return Err(ApiError::Validation(
             "asset changed after this draft was created; discard and create a new event".into(),
         ));
+    }
+    let later_posted_event: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE asset_id=$1 AND status='posted' AND id<>$2 AND (effective_date>$3 OR (effective_date=$3 AND created_at>$4)))")
+        .bind(asset_id).bind(event_id).bind(effective_date).bind(created_at).fetch_one(&mut *tx).await?;
+    if later_posted_event {
+        return Err(ApiError::Validation("a later lifecycle event is already posted; process events in effective-date order".into()));
+    }
+    if event_type == "reversal" {
+        let original_id = reversal_of.ok_or(ApiError::Internal)?;
+        sqlx::query("SELECT id FROM asset_lifecycle_events WHERE id=$1 AND legal_entity_id=$2 AND status='posted' FOR UPDATE")
+            .bind(original_id).bind(entity).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+        let already_reversed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE reversal_of=$1 AND status='posted')")
+            .bind(original_id).fetch_one(&mut *tx).await?;
+        if already_reversed {
+            return Err(ApiError::Validation("the original lifecycle event already has a posted reversal".into()));
+        }
     }
 
     let mut entries: Vec<BookEntryDraft> = Vec::new();
