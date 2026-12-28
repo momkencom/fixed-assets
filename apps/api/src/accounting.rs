@@ -479,7 +479,6 @@ mod daily_tests {
     }
 }
 
-
 #[cfg(test)]
 mod retirement_tests {
     use super::*;
@@ -505,7 +504,10 @@ mod retirement_tests {
             NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(),
         ));
         assert_eq!(rows.len(), 6);
-        assert_eq!(rows.last().unwrap().period_start, NaiveDate::from_ymd_opt(2025, 6, 1).unwrap());
+        assert_eq!(
+            rows.last().unwrap().period_start,
+            NaiveDate::from_ymd_opt(2025, 6, 1).unwrap()
+        );
     }
 
     #[test]
@@ -515,7 +517,10 @@ mod retirement_tests {
             NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(),
         ));
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows.last().unwrap().period_start, NaiveDate::from_ymd_opt(2025, 5, 1).unwrap());
+        assert_eq!(
+            rows.last().unwrap().period_start,
+            NaiveDate::from_ymd_opt(2025, 5, 1).unwrap()
+        );
     }
 
     #[test]
