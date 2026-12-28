@@ -11,7 +11,7 @@ use axum::{
 use calamine::{open_workbook_auto_from_rs, Reader};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::{collections::HashSet, io::Cursor, str::FromStr};
@@ -27,7 +27,7 @@ struct PreviewRow {
     name: Option<String>,
 }
 #[derive(Serialize)]
-struct PreviewResult {
+pub struct PreviewResult {
     batch_id: Uuid,
     filename: String,
     total_rows: usize,
@@ -266,7 +266,7 @@ pub async fn preview_assets(
     }))
 }
 #[derive(Serialize)]
-struct ImportSummary {
+pub struct ImportSummary {
     batch_id: Uuid,
     status: String,
     created_count: i32,
