@@ -574,6 +574,12 @@ mod database_tests {
             .execute(&pool)
             .await
             .unwrap();
+        let approver: Uuid = sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES('lifecycle_approver_test','unused') RETURNING id")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(approver).bind(role).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(approver).bind(entity).execute(&pool).await.unwrap();
         let source: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'SRC','Source') RETURNING id")
             .bind(entity).fetch_one(&pool).await.unwrap();
         let destination: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'DST','Destination') RETURNING id")
@@ -611,11 +617,20 @@ mod database_tests {
             .execute(&pool)
             .await
             .unwrap();
+        let approver_token = "lifecycle-approver-session";
+        let approver_hash = Sha256::digest(approver_token.as_bytes())
+            .iter().map(|b| format!("{b:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(approver).bind(approver_hash).bind(Utc::now() + chrono::Duration::hours(1))
+            .execute(&pool).await.unwrap();
         let state = AppState {
             pool,
             cookie_secure: false,
             web_origin: "https://app.example".into(),
         };
+        let mut approver_headers = HeaderMap::new();
+        approver_headers.insert(header::COOKIE, format!("momken_session={approver_token}").parse().unwrap());
+        approver_headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
@@ -691,8 +706,19 @@ mod database_tests {
         .unwrap()
         .0;
         assert_eq!(duplicate.id, draft.id);
+        let conflicting_key = create_event(
+            State(state.clone()), headers.clone(), Path(asset),
+            Json(LifecycleInput {
+                event_type: "cost_adjustment".into(), accounting_period_id: period,
+                effective_date: NaiveDate::from_ymd_opt(2025, 2, 1).unwrap(),
+                idempotency_key: "transfer-001".into(), reason: "Conflicting payload".into(),
+                source_reference: None, amount: Some("10".into()), proceeds: None,
+                disposal_percent: None, destination_branch_id: None, destination_location_id: None, reversal_of: None,
+            }),
+        ).await;
+        assert!(conflicting_key.is_err());
 
-        let posted = post_event(State(state.clone()), headers.clone(), Path(draft.id))
+        let posted = post_event(State(state.clone()), approver_headers.clone(), Path(draft.id))
             .await
             .unwrap()
             .0;
