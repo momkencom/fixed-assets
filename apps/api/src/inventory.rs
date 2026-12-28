@@ -433,11 +433,12 @@ pub async fn resolve_discrepancy(
         ));
     }
     let mut tx = s.pool.begin().await?;
-    let exists=sqlx::query("SELECT d.id FROM inventory_discrepancies d JOIN inventory_campaigns c ON c.id=d.campaign_id JOIN user_legal_entities ue ON ue.legal_entity_id=c.legal_entity_id WHERE d.id=$1 AND d.status='open' AND ue.user_id=$2 FOR UPDATE OF d").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?;
-    if exists.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    let row=sqlx::query_as::<_,Resolution>("INSERT INTO inventory_discrepancy_resolutions(discrepancy_id,resolution,reason,evidence_reference,resolved_by) VALUES($1,$2,$3,$4,$5) RETURNING id,discrepancy_id,resolution,reason,evidence_reference,resolved_by,resolved_at").bind(id).bind(resolution).bind(reason).bind(i.evidence_reference.as_deref().map(str::trim).filter(|x|!x.is_empty())).bind(actor.id).fetch_one(&mut *tx).await?;
+    let exists=sqlx::query("SELECT d.id,d.legal_entity_id FROM inventory_discrepancies d JOIN inventory_campaigns c ON c.id=d.campaign_id JOIN user_legal_entities ue ON ue.legal_entity_id=c.legal_entity_id WHERE d.id=$1 AND d.status='open' AND ue.user_id=$2 FOR UPDATE OF d").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?;
+    let entity: Uuid = exists.ok_or(ApiError::NotFound)?.get("legal_entity_id");
+    let row=sqlx::query_as::<_,Resolution>("INSERT INTO inventory_discrepancy_resolutions(discrepancy_id,legal_entity_id,resolution,reason,evidence_reference,resolved_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,discrepancy_id,resolution,reason,evidence_reference,resolved_by,resolved_at")
+        .bind(id).bind(entity).bind(resolution).bind(reason)
+        .bind(i.evidence_reference.as_deref().map(str::trim).filter(|x|!x.is_empty()))
+        .bind(actor.id).fetch_one(&mut *tx).await?;
     sqlx::query("UPDATE inventory_discrepancies SET status='resolved' WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
