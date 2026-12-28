@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod db;
 mod error;
+mod gl;
 mod imports;
 mod inventory;
 mod lifecycle;
@@ -93,6 +94,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/inventory-discrepancies/{id}/resolve",
             post(inventory::resolve_discrepancy),
         )
+        .route("/api/gl/accounts", get(gl::list_accounts).post(gl::create_account))
+        .route("/api/gl/mappings", post(gl::create_mapping))
+        .route("/api/gl/journals/preview", post(gl::preview_journal))
+        .route("/api/gl/journals/{id}", get(gl::get_journal))
+        .route("/api/gl/journals/{id}/export", post(gl::export_journal))
+        .route("/api/gl/balances/import", post(gl::import_gl_balances))
+        .route("/api/gl/reconciliation", post(gl::reconcile_gl))
+        .route("/api/reports/{report_type}", get(gl::run_report))
+        .route("/api/audit-events", get(gl::list_audit_events))
         .route(
             "/api/lifecycle-events/{id}/post",
             post(lifecycle::post_event),
