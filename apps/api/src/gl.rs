@@ -315,10 +315,16 @@ pub async fn preview_journal(
         ));
     }
     let mut tx = s.pool.begin().await?;
-    let (entity, book, period, currency, effective, event_type, reversal_of, status): (Uuid, Uuid, Uuid, String, NaiveDate, String, Option<Uuid>, String) = if i
-        .source_type
-        == "depreciation_run"
-    {
+    let (entity, book, period, currency, effective, event_type, reversal_of, status): (
+        Uuid,
+        Uuid,
+        Uuid,
+        String,
+        NaiveDate,
+        String,
+        Option<Uuid>,
+        String,
+    ) = if i.source_type == "depreciation_run" {
         let row=sqlx::query("SELECT r.legal_entity_id,r.accounting_book_id,r.accounting_period_id,r.currency,p.starts_on,r.status,NULL::varchar AS event_type,NULL::uuid AS reversal_of FROM depreciation_runs r JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE r.id=$1")
    .bind(i.source_id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
         (
@@ -978,30 +984,46 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
-    fn line(debit:Decimal,credit:Decimal)->DraftLine {
-        DraftLine{account_id:Uuid::nil(),asset_id:None,debit,credit,description:String::new(),dimensions:json!({})}
+    fn line(debit: Decimal, credit: Decimal) -> DraftLine {
+        DraftLine {
+            account_id: Uuid::nil(),
+            asset_id: None,
+            debit,
+            credit,
+            description: String::new(),
+            dimensions: json!({}),
+        }
     }
 
     #[test]
     fn accepts_balanced_debit_and_credit_lines() {
-        let lines=vec![line(Decimal::from(125),Decimal::ZERO),line(Decimal::ZERO,Decimal::from(125))];
-        assert_eq!(journal_totals(&lines).unwrap(),(Decimal::from(125),Decimal::from(125)));
+        let lines = vec![
+            line(Decimal::from(125), Decimal::ZERO),
+            line(Decimal::ZERO, Decimal::from(125)),
+        ];
+        assert_eq!(
+            journal_totals(&lines).unwrap(),
+            (Decimal::from(125), Decimal::from(125))
+        );
     }
     #[test]
     fn rejects_unbalanced_journal_totals() {
-        let lines=vec![line(Decimal::from(125),Decimal::ZERO),line(Decimal::ZERO,Decimal::from(120))];
+        let lines = vec![
+            line(Decimal::from(125), Decimal::ZERO),
+            line(Decimal::ZERO, Decimal::from(120)),
+        ];
         assert!(journal_totals(&lines).is_err());
     }
     #[test]
     fn rejects_lines_with_both_sides_or_no_amount() {
-        assert!(validate_line(Decimal::from(1),Decimal::from(1)).is_err());
-        assert!(validate_line(Decimal::ZERO,Decimal::ZERO).is_err());
-        assert!(validate_line(Decimal::from(-1),Decimal::ZERO).is_err());
+        assert!(validate_line(Decimal::from(1), Decimal::from(1)).is_err());
+        assert!(validate_line(Decimal::ZERO, Decimal::ZERO).is_err());
+        assert!(validate_line(Decimal::from(-1), Decimal::ZERO).is_err());
     }
     #[test]
     fn keeps_decimal_precision_without_float_conversion() {
-        let amount=Decimal::from_str("0.1001").unwrap();
-        let lines=vec![line(amount,Decimal::ZERO),line(Decimal::ZERO,amount)];
-        assert_eq!(journal_totals(&lines).unwrap().0,amount);
+        let amount = Decimal::from_str("0.1001").unwrap();
+        let lines = vec![line(amount, Decimal::ZERO), line(Decimal::ZERO, amount)];
+        assert_eq!(journal_totals(&lines).unwrap().0, amount);
     }
 }
