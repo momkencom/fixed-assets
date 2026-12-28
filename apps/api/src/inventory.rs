@@ -17,12 +17,20 @@ enum DiscrepancyKind {
     CustodyMismatch,
 }
 fn classify_observation(
-    eb: Option<&str>, el: Option<&str>, ec: Option<&str>,
-    ob: Option<&str>, ol: Option<&str>, oc: Option<&str>,
+    eb: Option<&str>,
+    el: Option<&str>,
+    ec: Option<&str>,
+    ob: Option<&str>,
+    ol: Option<&str>,
+    oc: Option<&str>,
 ) -> Vec<DiscrepancyKind> {
     let mut kinds = Vec::new();
-    if eb != ob || el != ol { kinds.push(DiscrepancyKind::Moved); }
-    if ec != oc { kinds.push(DiscrepancyKind::CustodyMismatch); }
+    if eb != ob || el != ol {
+        kinds.push(DiscrepancyKind::Moved);
+    }
+    if ec != oc {
+        kinds.push(DiscrepancyKind::CustodyMismatch);
+    }
     kinds
 }
 
@@ -267,7 +275,9 @@ pub async fn capture_scan(
         }
     }
     if i.observed_location_id.is_some() && i.observed_branch_id.is_none() {
-        return Err(ApiError::Validation("observed_branch_id is required when an observed location is supplied".into()));
+        return Err(ApiError::Validation(
+            "observed_branch_id is required when an observed location is supplied".into(),
+        ));
     }
     if let Some(l) = i.observed_location_id {
         let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM locations l JOIN branches b ON b.id=l.branch_id WHERE l.id=$1 AND b.legal_entity_id=$2 AND ($3::uuid IS NULL OR l.branch_id=$3))").bind(l).bind(entity).bind(i.observed_branch_id).fetch_one(&mut *tx).await?;
@@ -339,8 +349,18 @@ pub async fn complete_campaign(
             let oc = scan
                 .get::<Option<Uuid>, _>("observed_custodian_user_id")
                 .map(|v| v.to_string());
-            for kind in classify_observation(eb.as_deref(),el.as_deref(),ec.as_deref(),ob.as_deref(),ol.as_deref(),oc.as_deref()) {
-                let label = match kind { DiscrepancyKind::Moved => "moved", DiscrepancyKind::CustodyMismatch => "custody_mismatch" };
+            for kind in classify_observation(
+                eb.as_deref(),
+                el.as_deref(),
+                ec.as_deref(),
+                ob.as_deref(),
+                ol.as_deref(),
+                oc.as_deref(),
+            ) {
+                let label = match kind {
+                    DiscrepancyKind::Moved => "moved",
+                    DiscrepancyKind::CustodyMismatch => "custody_mismatch",
+                };
                 sqlx::query("INSERT INTO inventory_discrepancies(campaign_id,legal_entity_id,asset_id,discrepancy_type,expected_snapshot,observed_snapshot) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(campaign_id,asset_id,discrepancy_type) DO NOTHING")
                     .bind(id).bind(entity).bind(aid).bind(label)
                     .bind(json!({"branch_id":eb,"location_id":el,"custodian_user_id":ec}))
@@ -452,7 +472,17 @@ mod reconciliation_tests {
     }
     #[test]
     fn records_location_and_custody_mismatches_independently() {
-        assert_eq!(classify_observation(Some("b"),Some("r1"),Some("u1"),Some("b"),Some("r2"),Some("u2")),vec![DiscrepancyKind::Moved,DiscrepancyKind::CustodyMismatch]);
+        assert_eq!(
+            classify_observation(
+                Some("b"),
+                Some("r1"),
+                Some("u1"),
+                Some("b"),
+                Some("r2"),
+                Some("u2")
+            ),
+            vec![DiscrepancyKind::Moved, DiscrepancyKind::CustodyMismatch]
+        );
     }
     #[test]
     fn matching_observation_has_no_discrepancy() {
@@ -539,26 +569,67 @@ mod database_tests {
         let auditor: Uuid = sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES('inventory_readonly_test','unused') RETURNING id")
             .fetch_one(&state.pool).await.unwrap();
         let auditor_role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='auditor'")
-            .fetch_one(&state.pool).await.unwrap();
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
-            .bind(auditor).bind(auditor_role).execute(&state.pool).await.unwrap();
+            .bind(auditor)
+            .bind(auditor_role)
+            .execute(&state.pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
-            .bind(auditor).bind(entity).execute(&state.pool).await.unwrap();
+            .bind(auditor)
+            .bind(entity)
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let auditor_token = "inventory-auditor-session";
-        let auditor_hash = Sha256::digest(auditor_token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let auditor_hash = Sha256::digest(auditor_token.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
-            .bind(auditor).bind(auditor_hash).bind(Utc::now()+chrono::Duration::hours(1))
-            .execute(&state.pool).await.unwrap();
+            .bind(auditor)
+            .bind(auditor_hash)
+            .bind(Utc::now() + chrono::Duration::hours(1))
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let mut auditor_headers = HeaderMap::new();
-        auditor_headers.insert(header::COOKIE,format!("momken_session={auditor_token}").parse().unwrap());
-        auditor_headers.insert(header::ORIGIN,"https://app.example".parse().unwrap());
-        assert!(assign_custody(State(state.clone()),auditor_headers.clone(),Path(asset),Json(CustodyInput{
-            legal_entity_id:entity,custodian_user_id:Some(user),effective_date:NaiveDate::from_ymd_opt(2025,2,1).unwrap(),
-            reason:"Unauthorized attempt".into(),evidence_reference:None
-        })).await.is_err());
-        assert!(create_campaign(State(state.clone()),auditor_headers,Json(CampaignInput{
-            legal_entity_id:entity,code:"READONLY".into(),name:"Must be denied".into(),branch_id:branch,location_id:None,category_id:None
-        })).await.is_err());
+        auditor_headers.insert(
+            header::COOKIE,
+            format!("momken_session={auditor_token}").parse().unwrap(),
+        );
+        auditor_headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+        assert!(assign_custody(
+            State(state.clone()),
+            auditor_headers.clone(),
+            Path(asset),
+            Json(CustodyInput {
+                legal_entity_id: entity,
+                custodian_user_id: Some(user),
+                effective_date: NaiveDate::from_ymd_opt(2025, 2, 1).unwrap(),
+                reason: "Unauthorized attempt".into(),
+                evidence_reference: None
+            })
+        )
+        .await
+        .is_err());
+        assert!(create_campaign(
+            State(state.clone()),
+            auditor_headers,
+            Json(CampaignInput {
+                legal_entity_id: entity,
+                code: "READONLY".into(),
+                name: "Must be denied".into(),
+                branch_id: branch,
+                location_id: None,
+                category_id: None
+            })
+        )
+        .await
+        .is_err());
 
         let custody = assign_custody(
             State(state.clone()),
