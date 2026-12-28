@@ -75,7 +75,14 @@ pub async fn create_event(
 ) -> Result<Json<LifecycleEvent>, ApiError> {
     ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("lifecycle:write")).await?;
-    let allowed_types = ["capitalization", "cost_adjustment", "transfer", "retirement", "disposal", "reversal"];
+    let allowed_types = [
+        "capitalization",
+        "cost_adjustment",
+        "transfer",
+        "retirement",
+        "disposal",
+        "reversal",
+    ];
     if !allowed_types.contains(&i.event_type.as_str())
         || i.idempotency_key.trim().is_empty()
         || i.idempotency_key.len() > 120
@@ -83,24 +90,54 @@ pub async fn create_event(
         || i.reason.len() > 1000
         || i.source_reference.as_deref().is_some_and(|x| x.len() > 160)
     {
-        return Err(ApiError::Validation("invalid lifecycle event type, idempotency key, reason or source reference".into()));
+        return Err(ApiError::Validation(
+            "invalid lifecycle event type, idempotency key, reason or source reference".into(),
+        ));
     }
 
     let amount = decimal(i.amount.as_deref(), "amount", Decimal::ZERO)?;
     let proceeds = decimal(i.proceeds.as_deref(), "proceeds", Decimal::ZERO)?;
-    let percent = decimal(i.disposal_percent.as_deref(), "disposal_percent", Decimal::ZERO)?;
+    let percent = decimal(
+        i.disposal_percent.as_deref(),
+        "disposal_percent",
+        Decimal::ZERO,
+    )?;
     match i.event_type.as_str() {
-        "capitalization" if amount <= Decimal::ZERO => return Err(ApiError::Validation("capitalization amount must be greater than zero".into())),
-        "cost_adjustment" if amount == Decimal::ZERO => return Err(ApiError::Validation("cost adjustment amount cannot be zero".into())),
-        "transfer" if i.destination_branch_id.is_none() => return Err(ApiError::Validation("destination_branch_id is required for transfers".into())),
-        "retirement" => {},
-        "disposal" if percent <= Decimal::ZERO || percent > Decimal::from(100) => return Err(ApiError::Validation("disposal_percent must be greater than zero and at most 100".into())),
-        "disposal" if proceeds < Decimal::ZERO => return Err(ApiError::Validation("proceeds cannot be negative".into())),
-        "reversal" if i.reversal_of.is_none() => return Err(ApiError::Validation("reversal_of is required for reversal events".into())),
+        "capitalization" if amount <= Decimal::ZERO => {
+            return Err(ApiError::Validation(
+                "capitalization amount must be greater than zero".into(),
+            ))
+        }
+        "cost_adjustment" if amount == Decimal::ZERO => {
+            return Err(ApiError::Validation(
+                "cost adjustment amount cannot be zero".into(),
+            ))
+        }
+        "transfer" if i.destination_branch_id.is_none() => {
+            return Err(ApiError::Validation(
+                "destination_branch_id is required for transfers".into(),
+            ))
+        }
+        "retirement" => {}
+        "disposal" if percent <= Decimal::ZERO || percent > Decimal::from(100) => {
+            return Err(ApiError::Validation(
+                "disposal_percent must be greater than zero and at most 100".into(),
+            ))
+        }
+        "disposal" if proceeds < Decimal::ZERO => {
+            return Err(ApiError::Validation("proceeds cannot be negative".into()))
+        }
+        "reversal" if i.reversal_of.is_none() => {
+            return Err(ApiError::Validation(
+                "reversal_of is required for reversal events".into(),
+            ))
+        }
         _ => {}
     }
     if i.event_type != "reversal" && i.reversal_of.is_some() {
-        return Err(ApiError::Validation("reversal_of is only valid for reversal events".into()));
+        return Err(ApiError::Validation(
+            "reversal_of is only valid for reversal events".into(),
+        ));
     }
 
     let mut tx = s.pool.begin().await?;
@@ -111,12 +148,16 @@ pub async fn create_event(
     let current_location: Option<Uuid> = asset.get("location_id");
     let current_status: String = asset.get("status");
     if current_status == "retired" && i.event_type != "reversal" {
-        return Err(ApiError::Validation("retired assets cannot receive new lifecycle events".into()));
+        return Err(ApiError::Validation(
+            "retired assets cannot receive new lifecycle events".into(),
+        ));
     }
     let period: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2 AND status='open' AND $3 BETWEEN starts_on AND ends_on)")
         .bind(i.accounting_period_id).bind(entity).bind(i.effective_date).fetch_one(&mut *tx).await?;
     if !period {
-        return Err(ApiError::Validation("effective date must belong to an open accounting period for this legal entity".into()));
+        return Err(ApiError::Validation(
+            "effective date must belong to an open accounting period for this legal entity".into(),
+        ));
     }
     if let Some(existing) = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND idempotency_key=$2")
         .bind(entity).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {
@@ -129,43 +170,88 @@ pub async fn create_event(
         return Ok(Json(view));
     }
 
-    let before = json!({"branch_id":current_branch,"location_id":current_location,"status":current_status});
+    let before =
+        json!({"branch_id":current_branch,"location_id":current_location,"status":current_status});
     let mut after = before.clone();
     let mut destination_branch = None;
     let mut destination_location = None;
     if i.event_type == "transfer" {
-        let branch_id = i.destination_branch_id.ok_or_else(|| ApiError::Validation("destination branch is required".into()))?;
-        let valid_branch: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM branches WHERE id=$1 AND legal_entity_id=$2)")
-            .bind(branch_id).bind(entity).fetch_one(&mut *tx).await?;
-        if !valid_branch { return Err(ApiError::Validation("destination branch must belong to the asset legal entity".into())); }
+        let branch_id = i
+            .destination_branch_id
+            .ok_or_else(|| ApiError::Validation("destination branch is required".into()))?;
+        let valid_branch: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM branches WHERE id=$1 AND legal_entity_id=$2)",
+        )
+        .bind(branch_id)
+        .bind(entity)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !valid_branch {
+            return Err(ApiError::Validation(
+                "destination branch must belong to the asset legal entity".into(),
+            ));
+        }
         if let Some(location_id) = i.destination_location_id {
-            let valid_location: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM locations WHERE id=$1 AND branch_id=$2)")
-                .bind(location_id).bind(branch_id).fetch_one(&mut *tx).await?;
-            if !valid_location { return Err(ApiError::Validation("destination location must belong to the destination branch".into())); }
+            let valid_location: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM locations WHERE id=$1 AND branch_id=$2)",
+            )
+            .bind(location_id)
+            .bind(branch_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !valid_location {
+                return Err(ApiError::Validation(
+                    "destination location must belong to the destination branch".into(),
+                ));
+            }
         }
         destination_branch = Some(branch_id);
         destination_location = i.destination_location_id;
         after = json!({"branch_id":branch_id,"location_id":destination_location,"status":current_status});
-    } else if i.event_type == "retirement" || (i.event_type == "disposal" && percent == Decimal::from(100)) {
-        after = json!({"branch_id":current_branch,"location_id":current_location,"status":"retired"});
+    } else if i.event_type == "retirement"
+        || (i.event_type == "disposal" && percent == Decimal::from(100))
+    {
+        after =
+            json!({"branch_id":current_branch,"location_id":current_location,"status":"retired"});
     } else if i.event_type == "reversal" {
         let original = sqlx::query("SELECT asset_id,status,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE id=$1 AND legal_entity_id=$2 AND status='posted' FOR UPDATE")
             .bind(i.reversal_of).bind(entity).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
-        if original.get::<Uuid,_>("asset_id") != asset_id { return Err(ApiError::Validation("reversal must target an event for the same asset".into())); }
+        if original.get::<Uuid, _>("asset_id") != asset_id {
+            return Err(ApiError::Validation(
+                "reversal must target an event for the same asset".into(),
+            ));
+        }
         let already_reversed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE reversal_of=$1 AND status='posted')")
             .bind(i.reversal_of).fetch_one(&mut *tx).await?;
-        if already_reversed { return Err(ApiError::Validation("the original lifecycle event already has a posted reversal".into())); }
+        if already_reversed {
+            return Err(ApiError::Validation(
+                "the original lifecycle event already has a posted reversal".into(),
+            ));
+        }
         let original_after: Value = original.get("after_snapshot");
         let original_before: Value = original.get("before_snapshot");
-        if current_branch != original_after["branch_id"].as_str().and_then(|v| v.parse::<Uuid>().ok()).unwrap_or(current_branch)
-            || current_status != original_after["status"].as_str().unwrap_or(&current_status) {
-            return Err(ApiError::Validation("asset state no longer matches the event being reversed".into()));
+        if current_branch
+            != original_after["branch_id"]
+                .as_str()
+                .and_then(|v| v.parse::<Uuid>().ok())
+                .unwrap_or(current_branch)
+            || current_status != original_after["status"].as_str().unwrap_or(&current_status)
+        {
+            return Err(ApiError::Validation(
+                "asset state no longer matches the event being reversed".into(),
+            ));
         }
         after = original_before.clone();
-        destination_branch = after["branch_id"].as_str().and_then(|v| v.parse::<Uuid>().ok());
-        destination_location = after["location_id"].as_str().and_then(|v| v.parse::<Uuid>().ok());
+        destination_branch = after["branch_id"]
+            .as_str()
+            .and_then(|v| v.parse::<Uuid>().ok());
+        destination_location = after["location_id"]
+            .as_str()
+            .and_then(|v| v.parse::<Uuid>().ok());
     } else if i.destination_branch_id.is_some() || i.destination_location_id.is_some() {
-        return Err(ApiError::Validation("destination fields are only valid for transfer events".into()));
+        return Err(ApiError::Validation(
+            "destination fields are only valid for transfer events".into(),
+        ));
     }
 
     let row = sqlx::query("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,idempotency_key,reason,source_reference,amount,proceeds,disposal_percent,destination_branch_id,destination_location_id,reversal_of,before_snapshot,after_snapshot,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id,asset_id,event_type,effective_date,status,reason,source_reference,before_snapshot,after_snapshot")
@@ -188,8 +274,14 @@ pub async fn post_event(
     ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("lifecycle:write")).await?;
     let mut tx = s.pool.begin().await?;
-    let event = sqlx::query("SELECT * FROM asset_lifecycle_events WHERE id=$1 AND created_by=$2 FOR UPDATE")
-        .bind(event_id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+    let event = sqlx::query(
+        "SELECT * FROM asset_lifecycle_events WHERE id=$1 AND created_by=$2 FOR UPDATE",
+    )
+    .bind(event_id)
+    .bind(actor.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
     let entity: Uuid = event.get("legal_entity_id");
     let asset_id: Uuid = event.get("asset_id");
     let event_type: String = event.get("event_type");
@@ -213,7 +305,9 @@ pub async fn post_event(
     let period_end: NaiveDate = period.get("ends_on");
     let period_status: String = period.get("status");
     if period_status != "open" || effective_date < period_start || effective_date > period_end {
-        return Err(ApiError::Validation("accounting period is closed or does not contain the effective date".into()));
+        return Err(ApiError::Validation(
+            "accounting period is closed or does not contain the effective date".into(),
+        ));
     }
     let asset = sqlx::query("SELECT branch_id,location_id,status FROM assets WHERE id=$1 AND legal_entity_id=$2 FOR UPDATE")
         .bind(asset_id).bind(entity).fetch_one(&mut *tx).await?;
@@ -222,24 +316,37 @@ pub async fn post_event(
     let current_status: String = asset.get("status");
     if current_branch.to_string() != before["branch_id"].as_str().unwrap_or("")
         || current_status != before["status"].as_str().unwrap_or("")
-        || current_location.map(|x| x.to_string()) != before["location_id"].as_str().map(str::to_owned) {
-        return Err(ApiError::Validation("asset changed after this draft was created; discard and create a new event".into()));
+        || current_location.map(|x| x.to_string())
+            != before["location_id"].as_str().map(str::to_owned)
+    {
+        return Err(ApiError::Validation(
+            "asset changed after this draft was created; discard and create a new event".into(),
+        ));
     }
 
-    let mut entries: Vec<(Uuid,Decimal,Decimal,Decimal,Decimal,Decimal,Decimal,Value)> = Vec::new();
+    let mut entries: Vec<(
+        Uuid,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Value,
+    )> = Vec::new();
     if event_type == "reversal" {
         let originals = sqlx::query("SELECT accounting_book_id,cost_delta,accumulated_depreciation_delta,proceeds,carrying_value_delta,cost_before,cost_after,accumulated_depreciation_before,accumulated_depreciation_after,snapshot FROM asset_lifecycle_book_entries WHERE event_id=$1")
             .bind(reversal_of).fetch_all(&mut *tx).await?;
         for row in originals {
             let book: Uuid = row.get("accounting_book_id");
-            let cost_delta: Decimal = -row.get::<Decimal,_>("cost_delta");
-            let accum_delta: Decimal = -row.get::<Decimal,_>("accumulated_depreciation_delta");
-            let proceeds_delta: Decimal = -row.get::<Decimal,_>("proceeds");
-            let carrying_delta: Decimal = -row.get::<Decimal,_>("carrying_value_delta");
+            let cost_delta: Decimal = -row.get::<Decimal, _>("cost_delta");
+            let accum_delta: Decimal = -row.get::<Decimal, _>("accumulated_depreciation_delta");
+            let proceeds_delta: Decimal = -row.get::<Decimal, _>("proceeds");
+            let carrying_delta: Decimal = -row.get::<Decimal, _>("carrying_value_delta");
             let cost_before: Decimal = row.get("cost_after");
-            let cost_after = row.get::<Decimal,_>("cost_before");
+            let cost_after = row.get::<Decimal, _>("cost_before");
             let accum_before: Decimal = row.get("accumulated_depreciation_after");
-            let accum_after = row.get::<Decimal,_>("accumulated_depreciation_before");
+            let accum_after = row.get::<Decimal, _>("accumulated_depreciation_before");
             entries.push((book,cost_before,cost_delta,cost_after,accum_before,accum_delta,accum_after,json!({"reversal_of":reversal_of,"reversed_snapshot":row.get::<Value,_>("snapshot"),"proceeds":proceeds_delta.to_string(),"carrying_value_delta":carrying_delta.to_string()})));
         }
     } else {
@@ -258,7 +365,9 @@ pub async fn post_event(
                 "capitalization" | "cost_adjustment" => {
                     cost_delta = amount.unwrap_or(Decimal::ZERO);
                     if cost + cost_delta <= Decimal::ZERO || cost + cost_delta < residual {
-                        return Err(ApiError::Validation("cost adjustment would reduce book cost below residual value".into()));
+                        return Err(ApiError::Validation(
+                            "cost adjustment would reduce book cost below residual value".into(),
+                        ));
                     }
                 }
                 "retirement" | "disposal" => {
@@ -274,28 +383,74 @@ pub async fn post_event(
             let cost_after = cost + cost_delta;
             let accum_after = accumulated + accum_delta;
             let snapshot = json!({"effective_date":effective_date,"cost_before":cost.to_string(),"cost_delta":cost_delta.to_string(),"cost_after":cost_after.to_string(),"accumulated_before":accumulated.to_string(),"accumulated_delta":accum_delta.to_string(),"accumulated_after":accum_after.to_string(),"proceeds":proceeds_amount.to_string(),"carrying_value_delta":carrying_delta.to_string()});
-            entries.push((book,cost,cost_delta,cost_after,accumulated,accum_delta,accum_after,snapshot));
+            entries.push((
+                book,
+                cost,
+                cost_delta,
+                cost_after,
+                accumulated,
+                accum_delta,
+                accum_after,
+                snapshot,
+            ));
         }
     }
     if event_type != "transfer" && event_type != "reversal" && entries.is_empty() {
         return Err(ApiError::Validation("the asset has no accounting-book balances; create book balances before posting this lifecycle event".into()));
     }
-    for (book,cost_before,cost_delta,cost_after,accum_before,accum_delta,accum_after,snapshot) in entries {
-        let proceeds_amount = snapshot["proceeds"].as_str().and_then(|v| Decimal::from_str(v).ok()).unwrap_or_else(|| {
-            if event_type == "reversal" { Decimal::ZERO } else { Decimal::ZERO }
-        });
-        let carrying_delta = snapshot["carrying_value_delta"].as_str().and_then(|v| Decimal::from_str(v).ok()).unwrap_or(Decimal::ZERO);
+    for (
+        book,
+        cost_before,
+        cost_delta,
+        cost_after,
+        accum_before,
+        accum_delta,
+        accum_after,
+        snapshot,
+    ) in entries
+    {
+        let proceeds_amount = snapshot["proceeds"]
+            .as_str()
+            .and_then(|v| Decimal::from_str(v).ok())
+            .unwrap_or_else(|| {
+                if event_type == "reversal" {
+                    Decimal::ZERO
+                } else {
+                    Decimal::ZERO
+                }
+            });
+        let carrying_delta = snapshot["carrying_value_delta"]
+            .as_str()
+            .and_then(|v| Decimal::from_str(v).ok())
+            .unwrap_or(Decimal::ZERO);
         sqlx::query("INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
             .bind(event_id).bind(entity).bind(asset_id).bind(book).bind(cost_before).bind(cost_delta).bind(cost_after).bind(accum_before).bind(accum_delta).bind(accum_after).bind(proceeds_amount).bind(carrying_delta).bind(snapshot).execute(&mut *tx).await?;
     }
 
     if event_type == "transfer" || event_type == "reversal" {
-        let branch = after["branch_id"].as_str().and_then(|v| v.parse::<Uuid>().ok()).ok_or(ApiError::Internal)?;
-        let location = after["location_id"].as_str().and_then(|v| v.parse::<Uuid>().ok());
-        sqlx::query("UPDATE assets SET branch_id=$2,location_id=$3,status=$4,updated_at=NOW() WHERE id=$1")
-            .bind(asset_id).bind(branch).bind(location).bind(after["status"].as_str().unwrap_or("active")).execute(&mut *tx).await?;
-    } else if event_type == "retirement" || (event_type == "disposal" && percent == Some(Decimal::from(100))) {
-        sqlx::query("UPDATE assets SET status='retired',updated_at=NOW() WHERE id=$1").bind(asset_id).execute(&mut *tx).await?;
+        let branch = after["branch_id"]
+            .as_str()
+            .and_then(|v| v.parse::<Uuid>().ok())
+            .ok_or(ApiError::Internal)?;
+        let location = after["location_id"]
+            .as_str()
+            .and_then(|v| v.parse::<Uuid>().ok());
+        sqlx::query(
+            "UPDATE assets SET branch_id=$2,location_id=$3,status=$4,updated_at=NOW() WHERE id=$1",
+        )
+        .bind(asset_id)
+        .bind(branch)
+        .bind(location)
+        .bind(after["status"].as_str().unwrap_or("active"))
+        .execute(&mut *tx)
+        .await?;
+    } else if event_type == "retirement"
+        || (event_type == "disposal" && percent == Some(Decimal::from(100)))
+    {
+        sqlx::query("UPDATE assets SET status='retired',updated_at=NOW() WHERE id=$1")
+            .bind(asset_id)
+            .execute(&mut *tx)
+            .await?;
     }
     sqlx::query("UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1 AND status='draft'")
         .bind(event_id).bind(actor.id).execute(&mut *tx).await?;
@@ -322,7 +477,10 @@ mod tests {
 
     #[test]
     fn parses_lifecycle_decimal_values_exactly() {
-        assert_eq!(decimal(Some("1250.1250"), "amount", Decimal::ZERO).unwrap(), Decimal::from_str("1250.1250").unwrap());
+        assert_eq!(
+            decimal(Some("1250.1250"), "amount", Decimal::ZERO).unwrap(),
+            Decimal::from_str("1250.1250").unwrap()
+        );
     }
 
     #[test]
