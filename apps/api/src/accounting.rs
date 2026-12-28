@@ -292,8 +292,7 @@ pub async fn preview_run(
         if amount > Decimal::ZERO {
             let opening = rows
                 .iter()
-                .filter(|x| x.period_start < month_start(scope.2))
-                .next_back()
+                .rfind(|x| x.period_start < month_start(scope.2))
                 .map(|x| x.accumulated)
                 .unwrap_or(Decimal::ZERO);
             let closing = selected.last().map(|x| x.accumulated).unwrap_or(opening);
