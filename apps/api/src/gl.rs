@@ -278,6 +278,58 @@ pub async fn reconcile_gl(State(s):State<AppState>,h:HeaderMap,Json(i):Json<Reco
  tx.commit().await?;Ok(Json(ReconciliationView{run,lines}))
 }
 
+
+#[derive(Deserialize)]
+pub struct ReportQuery{pub legal_entity_id:Uuid,pub accounting_book_id:Option<Uuid>,pub from_date:NaiveDate,pub to_date:NaiveDate,pub status:Option<String>}
+pub async fn run_report(State(s):State<AppState>,h:HeaderMap,Path(report_type):Path<String>,Query(q):Query<ReportQuery>)->Result<Json<Vec<Value>>,ApiError>{
+ let actor=require_permission(&s,&h,Some("reports:read")).await?;
+ if q.from_date>q.to_date{return Err(ApiError::Validation("from_date must not be after to_date".into()));}
+ let allowed=["asset_register","cost_roll_forward","accumulated_depreciation","depreciation_expense","net_book_value","additions_disposals","asset_movements"];
+ if !allowed.contains(&report_type.as_str()){return Err(ApiError::Validation("unsupported report type".into()));}
+ let entity_access:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)").bind(actor.id).bind(q.legal_entity_id).fetch_one(&s.pool).await?;
+ if !entity_access{return Err(ApiError::NotFound);}
+ if report_type!="asset_register"{
+  let book=q.accounting_book_id.ok_or_else(||ApiError::Validation("accounting_book_id is required for this report".into()))?;
+  let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_books WHERE id=$1 AND legal_entity_id=$2)").bind(book).bind(q.legal_entity_id).fetch_one(&s.pool).await?;
+  if !ok{return Err(ApiError::NotFound);}
+ }
+ let mut rows=Vec::new();
+ match report_type.as_str(){
+  "asset_register"=>{
+   let result=sqlx::query("SELECT id,asset_tag,name,branch_id,location_id,status,acquisition_date,acquisition_cost,residual_value,useful_life_months FROM assets WHERE legal_entity_id=$1 AND acquisition_date BETWEEN $2 AND $3 AND ($4::text IS NULL OR status=$4) ORDER BY asset_tag")
+    .bind(q.legal_entity_id).bind(q.from_date).bind(q.to_date).bind(q.status.as_deref()).fetch_all(&s.pool).await?;
+   for r in result{rows.push(json!({"asset_id":r.get::<Uuid,_>("id"),"asset_tag":r.get::<String,_>("asset_tag"),"name":r.get::<String,_>("name"),"branch_id":r.get::<Uuid,_>("branch_id"),"location_id":r.get::<Option<Uuid>,_>("location_id"),"status":r.get::<String,_>("status"),"acquisition_date":r.get::<NaiveDate,_>("acquisition_date"),"acquisition_cost":r.get::<Decimal,_>("acquisition_cost").to_string(),"residual_value":r.get::<Decimal,_>("residual_value").to_string(),"useful_life_months":r.get::<i32,_>("useful_life_months")}));}
+  }
+  "cost_roll_forward"=>{
+   let result=sqlx::query("SELECT a.id,a.asset_tag,ab.acquisition_cost+COALESCE(SUM(le.cost_delta) FILTER(WHERE e.status='posted' AND e.effective_date<$3),0) AS opening_cost,ab.acquisition_cost+COALESCE(SUM(le.cost_delta) FILTER(WHERE e.status='posted' AND e.effective_date<=$4),0) AS closing_cost,COALESCE(SUM(le.cost_delta) FILTER(WHERE e.status='posted' AND e.effective_date BETWEEN $3 AND $4),0) AS period_change FROM asset_book_balances ab JOIN assets a ON a.id=ab.asset_id LEFT JOIN asset_lifecycle_book_entries le ON le.asset_id=a.id AND le.accounting_book_id=ab.accounting_book_id LEFT JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE ab.legal_entity_id=$1 AND ab.accounting_book_id=$2 AND ($5::text IS NULL OR a.status=$5) GROUP BY a.id,a.asset_tag,ab.acquisition_cost ORDER BY a.asset_tag")
+    .bind(q.legal_entity_id).bind(q.accounting_book_id).bind(q.from_date).bind(q.to_date).bind(q.status.as_deref()).fetch_all(&s.pool).await?;
+   for r in result{rows.push(json!({"asset_id":r.get::<Uuid,_>("id"),"asset_tag":r.get::<String,_>("asset_tag"),"opening_cost":r.get::<Decimal,_>("opening_cost").to_string(),"period_change":r.get::<Decimal,_>("period_change").to_string(),"closing_cost":r.get::<Decimal,_>("closing_cost").to_string()}));}
+  }
+  "accumulated_depreciation"|"net_book_value"=>{
+   let result=sqlx::query("SELECT a.id,a.asset_tag,ab.acquisition_cost+COALESCE((SELECT SUM(le.cost_delta) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=a.id AND le.accounting_book_id=ab.accounting_book_id AND e.status='posted' AND e.effective_date<=$3),0) AS cost,COALESCE((SELECT SUM(l.depreciation_amount) FROM depreciation_run_lines l JOIN depreciation_runs r ON r.id=l.run_id JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE l.asset_id=a.id AND l.accounting_book_id=ab.accounting_book_id AND r.status='posted' AND p.ends_on<=$3),0)+COALESCE((SELECT SUM(le.accumulated_depreciation_delta) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=a.id AND le.accounting_book_id=ab.accounting_book_id AND e.status='posted' AND e.effective_date<=$3),0) AS accumulated FROM asset_book_balances ab JOIN assets a ON a.id=ab.asset_id WHERE ab.legal_entity_id=$1 AND ab.accounting_book_id=$2 AND ($4::text IS NULL OR a.status=$4) ORDER BY a.asset_tag")
+    .bind(q.legal_entity_id).bind(q.accounting_book_id).bind(q.to_date).bind(q.status.as_deref()).fetch_all(&s.pool).await?;
+   for r in result{let cost:Decimal=r.get("cost");let accumulated:Decimal=r.get("accumulated");let mut item=json!({"asset_id":r.get::<Uuid,_>("id"),"asset_tag":r.get::<String,_>("asset_tag"),"cost":cost.to_string(),"accumulated_depreciation":accumulated.to_string()});if report_type=="net_book_value"{item["net_book_value"]=json!((cost-accumulated).to_string());}rows.push(item);}
+  }
+  "depreciation_expense"=>{
+   let result=sqlx::query("SELECT a.id,a.asset_tag,SUM(l.depreciation_amount) AS expense FROM depreciation_run_lines l JOIN depreciation_runs r ON r.id=l.run_id JOIN accounting_periods p ON p.id=r.accounting_period_id JOIN assets a ON a.id=l.asset_id WHERE r.legal_entity_id=$1 AND r.accounting_book_id=$2 AND r.status='posted' AND p.ends_on BETWEEN $3 AND $4 AND ($5::text IS NULL OR a.status=$5) GROUP BY a.id,a.asset_tag ORDER BY a.asset_tag")
+    .bind(q.legal_entity_id).bind(q.accounting_book_id).bind(q.from_date).bind(q.to_date).bind(q.status.as_deref()).fetch_all(&s.pool).await?;
+   for r in result{rows.push(json!({"asset_id":r.get::<Uuid,_>("id"),"asset_tag":r.get::<String,_>("asset_tag"),"depreciation_expense":r.get::<Decimal,_>("expense").to_string()}));}
+  }
+  "additions_disposals"=>{
+   let result=sqlx::query("SELECT e.event_type,COUNT(DISTINCT e.id)::bigint AS event_count,SUM(le.cost_delta) AS cost_change,SUM(le.proceeds) AS proceeds FROM asset_lifecycle_events e JOIN asset_lifecycle_book_entries le ON le.event_id=e.id WHERE e.legal_entity_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date BETWEEN $3 AND $4 AND e.event_type IN ('capitalization','cost_adjustment','disposal','retirement') GROUP BY e.event_type ORDER BY e.event_type")
+    .bind(q.legal_entity_id).bind(q.accounting_book_id).bind(q.from_date).bind(q.to_date).fetch_all(&s.pool).await?;
+   for r in result{rows.push(json!({"event_type":r.get::<String,_>("event_type"),"event_count":r.get::<i64,_>("event_count"),"cost_change":r.get::<Decimal,_>("cost_change").to_string(),"proceeds":r.get::<Decimal,_>("proceeds").to_string()}));}
+  }
+  "asset_movements"=>{
+   let result=sqlx::query("SELECT id,asset_id,effective_date,reason,source_reference,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND event_type='transfer' AND status='posted' AND effective_date BETWEEN $2 AND $3 ORDER BY effective_date,id")
+    .bind(q.legal_entity_id).bind(q.from_date).bind(q.to_date).fetch_all(&s.pool).await?;
+   for r in result{rows.push(json!({"event_id":r.get::<Uuid,_>("id"),"asset_id":r.get::<Uuid,_>("asset_id"),"effective_date":r.get::<NaiveDate,_>("effective_date"),"reason":r.get::<String,_>("reason"),"source_reference":r.get::<Option<String>,_>("source_reference"),"before":r.get::<Value,_>("before_snapshot"),"after":r.get::<Value,_>("after_snapshot")}));}
+  }
+  _=>{}
+ }
+ Ok(Json(rows))
+}
+
 #[derive(Serialize,FromRow)]
 pub struct AuditEvent{pub id:Uuid,pub legal_entity_id:Uuid,pub actor_id:Uuid,pub action:String,pub object_type:String,pub object_id:Uuid,pub occurred_at:DateTime<Utc>,pub effective_date:Option<NaiveDate>,pub correlation_reference:Option<String>,pub before_snapshot:Value,pub after_snapshot:Value}
 #[derive(Deserialize)]
