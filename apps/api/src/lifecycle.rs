@@ -788,11 +788,7 @@ mod database_tests {
         .await;
         assert!(conflicting_key.is_err());
 
-        let self_approval = post_event(
-            State(state.clone()),
-            headers.clone(),
-            Path(draft.id),
-        ).await;
+        let self_approval = post_event(State(state.clone()), headers.clone(), Path(draft.id)).await;
         assert!(self_approval.is_err());
         let posted = post_event(
             State(state.clone()),
