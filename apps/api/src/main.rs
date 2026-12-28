@@ -69,15 +69,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(inventory::list_identifiers).post(inventory::create_identifier),
         )
         .route("/api/inventory-campaigns", post(inventory::create_campaign))
-        .route("/api/inventory-campaigns/{id}", get(inventory::get_campaign))
-        .route("/api/inventory-campaigns/{id}/start", post(inventory::start_campaign))
+        .route(
+            "/api/inventory-campaigns/{id}",
+            get(inventory::get_campaign),
+        )
+        .route(
+            "/api/inventory-campaigns/{id}/start",
+            post(inventory::start_campaign),
+        )
         .route(
             "/api/inventory-campaigns/{id}/scans",
             get(inventory::list_scans).post(inventory::capture_scan),
         )
-        .route("/api/inventory-campaigns/{id}/complete", post(inventory::complete_campaign))
-        .route("/api/inventory-campaigns/{id}/discrepancies", get(inventory::list_discrepancies))
-        .route("/api/inventory-discrepancies/{id}/resolve", post(inventory::resolve_discrepancy))
+        .route(
+            "/api/inventory-campaigns/{id}/complete",
+            post(inventory::complete_campaign),
+        )
+        .route(
+            "/api/inventory-campaigns/{id}/discrepancies",
+            get(inventory::list_discrepancies),
+        )
+        .route(
+            "/api/inventory-discrepancies/{id}/resolve",
+            post(inventory::resolve_discrepancy),
+        )
         .route(
             "/api/lifecycle-events/{id}/post",
             post(lifecycle::post_event),
