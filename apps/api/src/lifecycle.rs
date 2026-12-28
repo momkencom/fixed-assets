@@ -194,14 +194,7 @@ pub async fn create_event(
             "retired assets cannot receive new lifecycle events".into(),
         ));
     }
-    let period: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2 AND status='open' AND $3 BETWEEN starts_on AND ends_on)")
-        .bind(i.accounting_period_id).bind(entity).bind(i.effective_date).fetch_one(&mut *tx).await?;
-    if !period {
-        return Err(ApiError::Validation(
-            "effective date must belong to an open accounting period for this legal entity".into(),
-        ));
-    }
-    if let Some(existing) = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,created_by,created_at,posted_by,posted_at,before_snapshot,after_snapshot,amount,proceeds,disposal_percent,destination_branch_id,destination_location_id,reversal_of FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND idempotency_key=$2")
+    if let Some(existing) = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,created_by,created_at,posted_by,posted_at,before_snapshot,after_snapshot,amount,proceeds,disposal_percent,destination_branch_id,destination_location_id,reversal_of,accounting_period_id FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND idempotency_key=$2")
         .bind(entity).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {
         let existing_asset: Uuid = existing.get("asset_id");
         let existing_source: Option<String> = existing.get("source_reference");
@@ -209,6 +202,7 @@ pub async fn create_event(
         if existing_asset != asset_id
             || existing.get::<String, _>("event_type") != i.event_type
             || existing.get::<NaiveDate, _>("effective_date") != i.effective_date
+            || existing.get::<Uuid, _>("accounting_period_id") != i.accounting_period_id
             || existing.get::<String, _>("reason") != i.reason.trim()
             || existing_source != requested_source
             || existing.get::<Option<Decimal>, _>("amount") != (if amount == Decimal::ZERO { None } else { Some(amount) })
@@ -223,6 +217,14 @@ pub async fn create_event(
         let view = event_view(existing);
         tx.commit().await?;
         return Ok(Json(view));
+    }
+
+    let period: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2 AND status='open' AND $3 BETWEEN starts_on AND ends_on)")
+        .bind(i.accounting_period_id).bind(entity).bind(i.effective_date).fetch_one(&mut *tx).await?;
+    if !period {
+        return Err(ApiError::Validation(
+            "effective date must belong to an open accounting period for this legal entity".into(),
+        ));
     }
 
     let before =
