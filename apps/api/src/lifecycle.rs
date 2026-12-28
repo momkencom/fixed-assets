@@ -354,6 +354,7 @@ pub async fn post_event(
     let asset_id: Uuid = event.get("asset_id");
     let event_type: String = event.get("event_type");
     let status: String = event.get("status");
+    let created_by: Uuid = event.get("created_by");
     let effective_date: NaiveDate = event.get("effective_date");
     let created_at: DateTime<Utc> = event.get("created_at");
     let period_id: Uuid = event.get("accounting_period_id");
@@ -367,6 +368,11 @@ pub async fn post_event(
         let view = event_view(event);
         tx.commit().await?;
         return Ok(Json(view));
+    }
+    if created_by == actor.id {
+        return Err(ApiError::Validation(
+            "the creator cannot approve and post their own lifecycle event".into(),
+        ));
     }
     let period = sqlx::query("SELECT starts_on,ends_on,status FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2 FOR UPDATE")
         .bind(period_id).bind(entity).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
@@ -782,6 +788,12 @@ mod database_tests {
         .await;
         assert!(conflicting_key.is_err());
 
+        let self_approval = post_event(
+            State(state.clone()),
+            headers.clone(),
+            Path(draft.id),
+        ).await;
+        assert!(self_approval.is_err());
         let posted = post_event(
             State(state.clone()),
             approver_headers.clone(),
