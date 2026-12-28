@@ -274,7 +274,13 @@ pub async fn preview_run(
         ));
     }
     let mut tx = s.pool.begin().await?;
-    let lock_key = format!("{}:{}:{}:{}", i.accounting_book_id, i.accounting_period_id, u.id, i.idempotency_key.trim());
+    let lock_key = format!(
+        "{}:{}:{}:{}",
+        i.accounting_book_id,
+        i.accounting_period_id,
+        u.id,
+        i.idempotency_key.trim()
+    );
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(lock_key)
         .execute(&mut *tx)
