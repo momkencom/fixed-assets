@@ -1,0 +1,10 @@
+{
+  "tracker": { "type": "github", "repo": "momkencom/fixed-assets" },
+  "stacks": ["rust", "react"],
+  "prHost": "github",
+  "gates": {
+    "coverage": { "mode": "auto", "min": 95 },
+    "e2e": { "mode": "auto" }
+  },
+  "test": { "coverageCommands": [] }
+}
