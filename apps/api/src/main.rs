@@ -1,3 +1,4 @@
+mod accounting;
 mod assets;
 mod auth;
 mod config;
@@ -28,6 +29,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { axum::Json(serde_json::json!({"status":"ok"})) }),
         )
         .route("/api/auth/login", post(auth::login))
+        .route("/api/accounting/books", get(accounting::list_books).post(accounting::create_book))
+        .route("/api/accounting/books/{id}/policies", post(accounting::create_policy))
+        .route("/api/accounting/books/{id}/assets", post(accounting::assign_asset))
+        .route("/api/depreciation/runs/preview", post(accounting::preview_run))
+        .route("/api/depreciation/runs/{id}/post", post(accounting::post_run))
         .route(
             "/api/assets",
             get(assets::list_assets).post(assets::create_asset),
