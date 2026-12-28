@@ -88,3 +88,59 @@ INSERT INTO role_permissions(role_id,permission_id)
  SELECT r.id,p.id FROM roles r JOIN permissions p ON p.name='accounting:read'
  WHERE r.name='auditor'
 ON CONFLICT DO NOTHING;
+
+
+-- Enforce legal-entity consistency across books, periods, runs and run lines.
+ALTER TABLE accounting_periods ADD CONSTRAINT accounting_periods_id_entity_unique UNIQUE(id, legal_entity_id);
+ALTER TABLE depreciation_runs ADD CONSTRAINT depreciation_runs_id_book_entity_unique UNIQUE(id, accounting_book_id, legal_entity_id);
+ALTER TABLE depreciation_runs
+  ADD CONSTRAINT depreciation_runs_book_entity_fk
+    FOREIGN KEY(accounting_book_id, legal_entity_id) REFERENCES accounting_books(id, legal_entity_id),
+  ADD CONSTRAINT depreciation_runs_period_entity_fk
+    FOREIGN KEY(accounting_period_id, legal_entity_id) REFERENCES accounting_periods(id, legal_entity_id);
+
+ALTER TABLE depreciation_run_lines ADD COLUMN legal_entity_id UUID;
+UPDATE depreciation_run_lines l
+SET legal_entity_id = r.legal_entity_id
+FROM depreciation_runs r
+WHERE r.id = l.run_id;
+ALTER TABLE depreciation_run_lines ALTER COLUMN legal_entity_id SET NOT NULL;
+ALTER TABLE depreciation_run_lines
+  ADD CONSTRAINT depreciation_run_lines_run_scope_fk
+    FOREIGN KEY(run_id, accounting_book_id, legal_entity_id)
+    REFERENCES depreciation_runs(id, accounting_book_id, legal_entity_id),
+  ADD CONSTRAINT depreciation_run_lines_asset_scope_fk
+    FOREIGN KEY(asset_id, legal_entity_id)
+    REFERENCES assets(id, legal_entity_id),
+  ADD CONSTRAINT depreciation_run_lines_policy_scope_fk
+    FOREIGN KEY(policy_id, accounting_book_id)
+    REFERENCES depreciation_policies(id, accounting_book_id);
+
+-- Posted runs and their calculation evidence are immutable.
+CREATE FUNCTION prevent_posted_depreciation_run_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.status = 'posted' THEN
+    RAISE EXCEPTION 'posted depreciation runs are immutable';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER depreciation_runs_immutable_after_post
+BEFORE UPDATE OR DELETE ON depreciation_runs
+FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_run_mutation();
+
+CREATE FUNCTION prevent_posted_depreciation_line_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE parent_status VARCHAR(16);
+BEGIN
+  SELECT status INTO parent_status FROM depreciation_runs WHERE id = COALESCE(OLD.run_id, NEW.run_id);
+  IF parent_status = 'posted' THEN
+    RAISE EXCEPTION 'lines of posted depreciation runs are immutable';
+  END IF;
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+CREATE TRIGGER depreciation_run_lines_immutable_after_post
+BEFORE INSERT OR UPDATE OR DELETE ON depreciation_run_lines
+FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_line_mutation();
