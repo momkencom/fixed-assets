@@ -1,4 +1,6 @@
 mod auth;
+mod assets;
+mod imports;
 mod config;
 mod db;
 mod error;
@@ -25,6 +27,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { axum::Json(serde_json::json!({"status":"ok"})) }),
         )
         .route("/api/auth/login", post(auth::login))
+        .route("/api/assets", get(assets::list_assets).post(assets::create_asset))
+        .route("/api/assets/{id}", axum::routing::put(assets::update_asset))
+        .route("/api/asset-categories", get(assets::list_categories).post(assets::create_category))
+        .route("/api/imports/assets/preview", post(imports::preview_assets))
+        .route("/api/imports/assets/{id}/confirm", post(imports::confirm_assets))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
         .route(
