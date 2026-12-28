@@ -1,0 +1,34 @@
+mod auth;
+mod config;
+mod db;
+mod error;
+mod organization;
+mod users;
+use axum::{routing::{get, post}, Router};
+use config::Config;
+use db::AppState;
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info,tower_http=info".into())).init();
+    let config = Config::from_env()?;
+    let state = db::connect(&config).await?;
+    let app = Router::new()
+        .route("/health", get(|| async { axum::Json(serde_json::json!({"status":"ok"})) }))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/me", get(auth::me))
+        .route("/api/admin/users", post(users::create_user).get(users::list_users))
+        .route("/api/admin/legal-entities", post(organization::create_legal_entity).get(organization::list_legal_entities))
+        .route("/api/admin/branches", post(organization::create_branch).get(organization::list_branches))
+        .route("/api/admin/accounting-periods", post(organization::create_period).get(organization::list_periods))
+        .with_state(state.clone())
+        .layer(CorsLayer::new().allow_origin(config.web_origin.parse::<http::HeaderValue>()?).allow_credentials(true)
+            .allow_methods([http::Method::GET, http::Method::POST, http::Method::OPTIONS]).allow_headers([http::header::CONTENT_TYPE]))
+        .layer(TraceLayer::new_for_http());
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port)).await?;
+    tracing::info!(port=config.port, "fixed-assets API listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
