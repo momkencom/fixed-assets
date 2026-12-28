@@ -196,7 +196,7 @@ pub async fn start_campaign(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Campaign>, ApiError> {
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
-    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns c SET status='active',started_at=NOW() WHERE c.id=$1 AND c.status='draft' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=c.legal_entity_id AND ue.user_id=$2) RETURNING c.id,c.legal_entity_id,c.code,c.name,c.branch_id,c.location_id,c.category_id,c.status,c.created_at,c.started_at,c.completed_at").bind(id).bind(actor.id).fetch_optional(&s.pool).await?.ok_or(ApiError::Validation("campaign must be a draft within your access".into()))?;
+    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns c SET status='active',started_at=NOW(),started_by=$2 WHERE c.id=$1 AND c.status='draft' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=c.legal_entity_id AND ue.user_id=$2) RETURNING c.id,c.legal_entity_id,c.code,c.name,c.branch_id,c.location_id,c.category_id,c.status,c.created_at,c.started_at,c.completed_at").bind(id).bind(actor.id).fetch_optional(&s.pool).await?.ok_or(ApiError::Validation("campaign must be a draft within your access".into()))?;
     Ok(Json(row))
 }
 pub async fn get_campaign(
@@ -378,7 +378,7 @@ pub async fn complete_campaign(
             }
         }
     }
-    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='completed',completed_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at").bind(id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='completed',completed_at=NOW(),completed_by=$2 WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at").bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(row))
 }
