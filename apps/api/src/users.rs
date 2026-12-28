@@ -1,4 +1,4 @@
-use crate::{auth::require_permission,db::AppState,error::ApiError};
+use crate::{auth::{ensure_origin,require_permission},db::AppState,error::ApiError};
 use argon2::{password_hash::{PasswordHasher,SaltString},Argon2};
 use axum::{extract::State,http::HeaderMap,Json};
 use rand::rngs::OsRng;
@@ -7,7 +7,7 @@ use uuid::Uuid;
 #[derive(Deserialize)]pub struct CreateUserInput{username:String,password:String,role:String}
 #[derive(Serialize)]pub struct UserSummary{id:Uuid,username:String,is_active:bool}
 pub async fn create_user(State(s):State<AppState>,h:HeaderMap,Json(i):Json<CreateUserInput>)->Result<Json<UserSummary>,ApiError>{
- require_permission(&s,&h,Some("users:write")).await?;let username=i.username.trim().to_lowercase();
+ ensure_origin(&h,&s.web_origin)?;require_permission(&s,&h,Some("users:write")).await?;let username=i.username.trim().to_lowercase();
  if username.len()<3||username.len()>80||i.password.len()<12{return Err(ApiError::Validation("username must be 3-80 characters and password at least 12 characters".into()))}
  let salt=SaltString::generate(&mut OsRng);let hash=Argon2::default().hash_password(i.password.as_bytes(),&salt).map_err(|_|ApiError::Internal)?.to_string();
  let mut tx=s.pool.begin().await?;
