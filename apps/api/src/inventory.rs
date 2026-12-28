@@ -787,8 +787,14 @@ mod database_tests {
             .0;
         assert_eq!(completed.status, "completed");
         let replay_after_completion = capture_scan(
-            State(state.clone()), headers.clone(), Path(campaign.id), Json(valid_input())
-        ).await.unwrap().0;
+            State(state.clone()),
+            headers.clone(),
+            Path(campaign.id),
+            Json(valid_input()),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(replay_after_completion.id, valid.id);
         let discrepancies =
             list_discrepancies(State(state.clone()), headers.clone(), Path(campaign.id))
