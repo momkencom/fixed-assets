@@ -16,6 +16,8 @@ use sqlx::Row;
 use std::str::FromStr;
 use uuid::Uuid;
 
+type BookEntryDraft = (Uuid, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal, Value);
+
 #[derive(Deserialize)]
 pub struct LifecycleInput {
     pub event_type: String,
@@ -324,16 +326,7 @@ pub async fn post_event(
         ));
     }
 
-    let mut entries: Vec<(
-        Uuid,
-        Decimal,
-        Decimal,
-        Decimal,
-        Decimal,
-        Decimal,
-        Decimal,
-        Value,
-    )> = Vec::new();
+    let mut entries: Vec<BookEntryDraft> = Vec::new();
     if event_type == "reversal" {
         let originals = sqlx::query("SELECT accounting_book_id,cost_delta,accumulated_depreciation_delta,proceeds,carrying_value_delta,cost_before,cost_after,accumulated_depreciation_before,accumulated_depreciation_after,snapshot FROM asset_lifecycle_book_entries WHERE event_id=$1")
             .bind(reversal_of).fetch_all(&mut *tx).await?;
@@ -409,16 +402,7 @@ pub async fn post_event(
         snapshot,
     ) in entries
     {
-        let proceeds_amount = snapshot["proceeds"]
-            .as_str()
-            .and_then(|v| Decimal::from_str(v).ok())
-            .unwrap_or_else(|| {
-                if event_type == "reversal" {
-                    Decimal::ZERO
-                } else {
-                    Decimal::ZERO
-                }
-            });
+        let proceeds_amount = snapshot["proceeds"].as_str().and_then(|v| Decimal::from_str(v).ok()).unwrap_or(Decimal::ZERO);
         let carrying_delta = snapshot["carrying_value_delta"]
             .as_str()
             .and_then(|v| Decimal::from_str(v).ok())
