@@ -478,3 +478,55 @@ mod daily_tests {
         assert_eq!(sum, Decimal::from(1200));
     }
 }
+
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    fn sample(convention: &str, retirement_date: NaiveDate) -> CalcInput {
+        CalcInput {
+            asset_id: Uuid::nil(),
+            policy_id: Uuid::nil(),
+            acquisition_cost: Decimal::from(1200),
+            residual_value: Decimal::ZERO,
+            useful_life_months: 12,
+            in_service_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            retirement_date: Some(retirement_date),
+            convention: convention.into(),
+            rounding_scale: 2,
+        }
+    }
+
+    #[test]
+    fn full_month_convention_includes_retirement_month_only() {
+        let rows = schedule(&sample(
+            "full_month",
+            NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(),
+        ));
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.last().unwrap().period_start, NaiveDate::from_ymd_opt(2025, 6, 1).unwrap());
+    }
+
+    #[test]
+    fn next_month_convention_stops_in_retirement_month() {
+        let rows = schedule(&sample(
+            "next_month",
+            NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(),
+        ));
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.last().unwrap().period_start, NaiveDate::from_ymd_opt(2025, 5, 1).unwrap());
+    }
+
+    #[test]
+    fn daily_prorata_convention_prorates_retirement_month_without_accelerating_remaining_basis() {
+        let rows = schedule(&sample(
+            "daily_prorata",
+            NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(),
+        ));
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.last().unwrap().depreciation, Decimal::from(50));
+        let total: Decimal = rows.iter().map(|row| row.depreciation).sum();
+        assert!(total < Decimal::from(1200));
+    }
+}
