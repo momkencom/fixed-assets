@@ -144,3 +144,97 @@ mod reconciliation_tests{
  #[test]fn identifies_custody_mismatch(){assert_eq!(classify_observation(Some("b"),Some("r1"),Some("u1"),Some("b"),Some("r1"),Some("u2")),Some(DiscrepancyKind::CustodyMismatch));}
  #[test]fn matching_observation_has_no_discrepancy(){assert_eq!(classify_observation(Some("b"),Some("r1"),Some("u1"),Some("b"),Some("r1"),Some("u1")),None);}
 }
+
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+    use axum::http::{header, HeaderMap};
+    use chrono::Utc;
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn custody_identifiers_and_campaign_scans_are_auditable_and_idempotent(pool: PgPool) {
+        let user: Uuid = sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES('inventory_flow_test','unused') RETURNING id")
+            .fetch_one(&pool).await.unwrap();
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user).bind(role).execute(&pool).await.unwrap();
+        let entity: Uuid = sqlx::query_scalar("INSERT INTO legal_entities(code,name) VALUES('INV1','Inventory Entity') RETURNING id")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(user).bind(entity).execute(&pool).await.unwrap();
+        let branch: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id")
+            .bind(entity).fetch_one(&pool).await.unwrap();
+        let category: Uuid = sqlx::query_scalar("INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'IT','IT Equipment',48) RETURNING id")
+            .bind(entity).fetch_one(&pool).await.unwrap();
+        let asset: Uuid = sqlx::query_scalar("INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'INV-001','Laptop','2025-01-01','2025-01-01',1000,0,48,$4) RETURNING id")
+            .bind(entity).bind(category).bind(branch).bind(user).fetch_one(&pool).await.unwrap();
+        let _missing_asset: Uuid = sqlx::query_scalar("INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'INV-002','Monitor','2025-01-01','2025-01-01',300,0,48,$4) RETURNING id")
+            .bind(entity).bind(category).bind(branch).bind(user).fetch_one(&pool).await.unwrap();
+
+        let token = "inventory-flow-session";
+        let hash = Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(user).bind(hash).bind(Utc::now()+chrono::Duration::hours(1)).execute(&pool).await.unwrap();
+        let mut headers=HeaderMap::new();
+        headers.insert(header::COOKIE,format!("momken_session={token}").parse().unwrap());
+        headers.insert(header::ORIGIN,"https://app.example".parse().unwrap());
+        let state=AppState{pool,cookie_secure:false,web_origin:"https://app.example".into()};
+
+        let custody=assign_custody(State(state.clone()),headers.clone(),Path(asset),Json(CustodyInput{
+            legal_entity_id:entity,custodian_user_id:Some(user),effective_date:NaiveDate::from_ymd_opt(2025,2,1).unwrap(),
+            reason:"Initial custody".into(),evidence_reference:Some("HANDOVER-1".into())
+        })).await.unwrap().0;
+        assert_eq!(custody.custodian_user_id,Some(user));
+        let history=list_custody(State(state.clone()),headers.clone(),Path(asset)).await.unwrap().0;
+        assert_eq!(history.len(),1);
+
+        let identifier=create_identifier(State(state.clone()),headers.clone(),Path(asset),Json(IdentifierInput{legal_entity_id:entity,identifier_type:"qr".into()})).await.unwrap().0;
+        assert!(create_identifier(State(state.clone()),headers.clone(),Path(asset),Json(IdentifierInput{legal_entity_id:entity,identifier_type:"qr".into()})).await.is_err());
+
+        let campaign=create_campaign(State(state.clone()),headers.clone(),Json(CampaignInput{
+            legal_entity_id:entity,code:"FY25-HQ".into(),name:"HQ physical count".into(),branch_id:branch,location_id:None,category_id:None
+        })).await.unwrap().0;
+        let before_start=capture_scan(State(state.clone()),headers.clone(),Path(campaign.id),Json(ScanInput{
+            client_event_id:"offline-1".into(),raw_identifier:identifier.identifier_value.clone(),observed_branch_id:Some(branch),
+            observed_location_id:None,observed_custodian_user_id:Some(user),note:None
+        })).await;
+        assert!(before_start.is_err());
+        let active=start_campaign(State(state.clone()),headers.clone(),Path(campaign.id)).await.unwrap().0;
+        assert_eq!(active.status,"active");
+
+        let unknown=capture_scan(State(state.clone()),headers.clone(),Path(campaign.id),Json(ScanInput{
+            client_event_id:"offline-unknown".into(),raw_identifier:"NO-SUCH-TAG".into(),observed_branch_id:Some(branch),
+            observed_location_id:None,observed_custodian_user_id:None,note:Some("Unrecognized label".into())
+        })).await.unwrap().0;
+        assert_eq!(unknown.scan_status,"unknown");
+        let valid_input=||ScanInput{client_event_id:"offline-valid".into(),raw_identifier:identifier.identifier_value.clone(),
+            observed_branch_id:Some(branch),observed_location_id:None,observed_custodian_user_id:Some(user),note:None};
+        let valid=capture_scan(State(state.clone()),headers.clone(),Path(campaign.id),Json(valid_input())).await.unwrap().0;
+        assert_eq!(valid.scan_status,"captured");
+        let replay=capture_scan(State(state.clone()),headers.clone(),Path(campaign.id),Json(valid_input())).await.unwrap().0;
+        assert_eq!(replay.id,valid.id);
+        let duplicate=capture_scan(State(state.clone()),headers.clone(),Path(campaign.id),Json(ScanInput{
+            client_event_id:"offline-duplicate".into(),raw_identifier:identifier.identifier_value.clone(),observed_branch_id:Some(branch),
+            observed_location_id:None,observed_custodian_user_id:Some(user),note:None
+        })).await.unwrap().0;
+        assert_eq!(duplicate.scan_status,"duplicate");
+        let scans=list_scans(State(state.clone()),headers.clone(),Path(campaign.id)).await.unwrap().0;
+        assert_eq!(scans.len(),3);
+
+        let completed=complete_campaign(State(state.clone()),headers.clone(),Path(campaign.id)).await.unwrap().0;
+        assert_eq!(completed.status,"completed");
+        let discrepancies=list_discrepancies(State(state.clone()),headers.clone(),Path(campaign.id)).await.unwrap().0;
+        assert_eq!(discrepancies.len(),1);
+        assert_eq!(discrepancies[0].discrepancy_type,"missing");
+        let resolved=resolve_discrepancy(State(state.clone()),headers.clone(),Path(discrepancies[0].id),Json(ResolutionInput{
+            resolution:"asset_not_located".into(),reason:"Confirmed not found during recount".into(),evidence_reference:Some("COUNT-REPORT-1".into())
+        })).await.unwrap().0;
+        assert_eq!(resolved.resolved_by,user);
+        let after=list_discrepancies(State(state),headers,Path(campaign.id)).await.unwrap().0;
+        assert_eq!(after[0].status,"resolved");
+    }
+}
