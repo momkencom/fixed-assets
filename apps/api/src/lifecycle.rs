@@ -565,6 +565,7 @@ mod tests {
     #[test]
     fn rejects_invalid_decimal_values() {
         assert!(decimal(Some("12,50"), "amount", Decimal::ZERO).is_err());
+        assert!(decimal(Some("1.00001"), "amount", Decimal::ZERO).is_err());
     }
 
     #[test]
