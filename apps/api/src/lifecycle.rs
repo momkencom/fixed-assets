@@ -919,6 +919,11 @@ mod database_tests {
             .execute(&state.pool)
             .await
             .unwrap();
+        let replay_after_close = create_event(
+            State(state.clone()), headers.clone(), Path(asset), Json(input()),
+        ).await.unwrap().0;
+        assert_eq!(replay_after_close.id, draft.id);
+        assert_eq!(replay_after_close.status, "posted");
         let closed_period_event = create_event(
             State(state.clone()),
             headers.clone(),
