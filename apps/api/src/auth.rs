@@ -175,3 +175,59 @@ mod tests {
         assert!(ensure_origin(&h, "https://app.example").is_err());
     }
 }
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+    use chrono::Duration;
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn seeded_roles_enforce_server_side_permissions(pool: PgPool) {
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES('auditor_test','not-used') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let role_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM roles WHERE name='auditor'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user_id)
+            .bind(role_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let token = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(user_id)
+            .bind(digest(&token))
+            .bind(Utc::now() + Duration::hours(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let state = AppState {
+            pool,
+            cookie_secure: false,
+            web_origin: "https://app.example".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("momken_session={token}").parse().unwrap(),
+        );
+
+        assert!(require_permission(&state, &headers, Some("organization:read"))
+            .await
+            .is_ok());
+        assert!(matches!(
+            require_permission(&state, &headers, Some("organization:write")).await,
+            Err(ApiError::Forbidden)
+        ));
+    }
+}
