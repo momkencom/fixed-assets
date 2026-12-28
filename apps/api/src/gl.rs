@@ -10,7 +10,7 @@ mod tests {
             DraftLine { debit: Decimal::from(125), credit: Decimal::ZERO },
             DraftLine { debit: Decimal::ZERO, credit: Decimal::from(125) },
         ];
-        assert_eq!(journal_totals(&lines), Ok((Decimal::from(125), Decimal::from(125))));
+        assert_eq!(journal_totals(&lines).unwrap(), (Decimal::from(125), Decimal::from(125)));
     }
 
     #[test]
