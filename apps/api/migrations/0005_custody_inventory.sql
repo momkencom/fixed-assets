@@ -24,21 +24,26 @@ CREATE TABLE inventory_campaigns (
  UNIQUE(legal_entity_id,code), UNIQUE(id,legal_entity_id)
 );
 CREATE TABLE inventory_scan_attempts (
- id UUID PRIMARY KEY DEFAULT gen_random_uuid(), campaign_id UUID NOT NULL REFERENCES inventory_campaigns(id) ON DELETE RESTRICT,
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), campaign_id UUID NOT NULL, legal_entity_id UUID NOT NULL,
  client_event_id VARCHAR(120) NOT NULL, raw_identifier VARCHAR(160) NOT NULL, asset_id UUID REFERENCES assets(id) ON DELETE RESTRICT,
  scan_status VARCHAR(16) NOT NULL CHECK(scan_status IN ('captured','unknown','duplicate')),
  observed_branch_id UUID REFERENCES branches(id), observed_location_id UUID REFERENCES locations(id),
  observed_custodian_user_id UUID REFERENCES users(id), scanned_by UUID NOT NULL REFERENCES users(id),
- scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), note TEXT NOT NULL DEFAULT '', UNIQUE(campaign_id,client_event_id)
+ scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), note TEXT NOT NULL DEFAULT '', UNIQUE(campaign_id,client_event_id),
+ FOREIGN KEY(campaign_id,legal_entity_id) REFERENCES inventory_campaigns(id,legal_entity_id) ON DELETE RESTRICT,
+ FOREIGN KEY(asset_id,legal_entity_id) REFERENCES assets(id,legal_entity_id) ON DELETE RESTRICT,
+ FOREIGN KEY(observed_branch_id,legal_entity_id) REFERENCES branches(id,legal_entity_id) ON DELETE RESTRICT
 );
 CREATE UNIQUE INDEX inventory_one_valid_scan_per_asset_idx ON inventory_scan_attempts(campaign_id,asset_id) WHERE scan_status='captured' AND asset_id IS NOT NULL;
 CREATE TABLE inventory_discrepancies (
- id UUID PRIMARY KEY DEFAULT gen_random_uuid(), campaign_id UUID NOT NULL REFERENCES inventory_campaigns(id) ON DELETE RESTRICT,
- asset_id UUID REFERENCES assets(id) ON DELETE RESTRICT,
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), campaign_id UUID NOT NULL, legal_entity_id UUID NOT NULL,
+ asset_id UUID,
  discrepancy_type VARCHAR(24) NOT NULL CHECK(discrepancy_type IN ('missing','unexpected','moved','custody_mismatch')),
  expected_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb, observed_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
  status VARCHAR(12) NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved')), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
- UNIQUE(campaign_id,asset_id,discrepancy_type)
+ UNIQUE(campaign_id,asset_id,discrepancy_type),
+ FOREIGN KEY(campaign_id,legal_entity_id) REFERENCES inventory_campaigns(id,legal_entity_id) ON DELETE RESTRICT,
+ FOREIGN KEY(asset_id,legal_entity_id) REFERENCES assets(id,legal_entity_id) ON DELETE RESTRICT
 );
 CREATE TABLE inventory_discrepancy_resolutions (
  id UUID PRIMARY KEY DEFAULT gen_random_uuid(), discrepancy_id UUID NOT NULL REFERENCES inventory_discrepancies(id) ON DELETE RESTRICT,
@@ -53,3 +58,13 @@ INSERT INTO role_permissions(role_id,permission_id)
 SELECT r.id,p.id FROM roles r CROSS JOIN permissions p
 WHERE (r.name IN ('administrator','asset_accountant','branch_officer') AND p.name IN ('custody:read','custody:write','inventory:read','inventory:write','inventory:resolve'))
  OR (r.name='auditor' AND p.name IN ('custody:read','inventory:read')) ON CONFLICT DO NOTHING;
+
+CREATE FUNCTION prevent_inventory_resolution_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+ RAISE EXCEPTION 'inventory discrepancy resolution history is immutable';
+END;
+$$;
+CREATE TRIGGER inventory_resolutions_immutable
+BEFORE UPDATE OR DELETE ON inventory_discrepancy_resolutions
+FOR EACH ROW EXECUTE FUNCTION prevent_inventory_resolution_mutation();
