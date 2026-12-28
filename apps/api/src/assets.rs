@@ -90,3 +90,35 @@ mod tests {
  #[test] fn rejects_in_service_date_before_acquisition(){let mut input=sample();input.in_service_date=NaiveDate::from_ymd_opt(2024,12,31).unwrap();assert!(validate(&input).is_err());}
  #[test] fn rejects_non_positive_useful_life(){let mut input=sample();input.useful_life_months=0;assert!(validate(&input).is_err());}
 }
+
+#[cfg(test)]
+mod database_tests {
+ use super::*;
+ use axum::{extract::Query,http::{HeaderMap,header}};
+ use chrono::Utc;
+ use sha2::{Digest,Sha256};
+ use sqlx::PgPool;
+ #[sqlx::test(migrations="./migrations")]
+ async fn asset_register_never_leaks_assets_across_legal_entities(pool:PgPool){
+  let user:Uuid=sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES('asset_scope_test','unused') RETURNING id").fetch_one(&pool).await.unwrap();
+  let role:Uuid=sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'").fetch_one(&pool).await.unwrap();
+  sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)").bind(user).bind(role).execute(&pool).await.unwrap();
+  let entity1:Uuid=sqlx::query_scalar("INSERT INTO legal_entities(code,name) VALUES('SCOPE1','Scope One') RETURNING id").fetch_one(&pool).await.unwrap();
+  let entity2:Uuid=sqlx::query_scalar("INSERT INTO legal_entities(code,name) VALUES('SCOPE2','Scope Two') RETURNING id").fetch_one(&pool).await.unwrap();
+  sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)").bind(user).bind(entity1).execute(&pool).await.unwrap();
+  let branch1:Uuid=sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id").bind(entity1).fetch_one(&pool).await.unwrap();
+  let branch2:Uuid=sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id").bind(entity2).fetch_one(&pool).await.unwrap();
+  let cat1:Uuid=sqlx::query_scalar("INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'IT','IT Equipment',48) RETURNING id").bind(entity1).fetch_one(&pool).await.unwrap();
+  let cat2:Uuid=sqlx::query_scalar("INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'IT','IT Equipment',48) RETURNING id").bind(entity2).fetch_one(&pool).await.unwrap();
+  for (entity,branch,category,tag) in [(entity1,branch1,cat1,"OWN-1"),(entity2,branch2,cat2,"OTHER-1")]{
+   sqlx::query("INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,$4,'Laptop','2025-01-01','2025-01-01',1000,0,48,$5)")
+    .bind(entity).bind(category).bind(branch).bind(tag).bind(user).execute(&pool).await.unwrap();
+  }
+  let token="asset-scope-session";let hash=Sha256::digest(token.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+  sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)").bind(user).bind(hash).bind(Utc::now()+chrono::Duration::hours(1)).execute(&pool).await.unwrap();
+  let mut headers=HeaderMap::new();headers.insert(header::COOKIE,format!("momken_session={token}").parse().unwrap());
+  let state=AppState{pool,cookie_secure:false,web_origin:"https://app.example".into()};
+  let result=list_assets(State(state),headers,Query(ListQuery{legal_entity_id:None,search:None,category_id:None,branch_id:None,status:None,page:None,page_size:None})).await.unwrap();
+  assert_eq!(result.0.total,1);assert_eq!(result.0.items[0].asset_tag,"OWN-1");
+ }
+}
