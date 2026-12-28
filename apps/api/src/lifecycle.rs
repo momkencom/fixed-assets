@@ -153,10 +153,20 @@ pub async fn create_event(
         }
         _ => {}
     }
-    if i.event_type != "reversal" && i.reversal_of.is_some() {
-        return Err(ApiError::Validation(
-            "reversal_of is only valid for reversal events".into(),
-        ));
+    let has_transfer_target = i.destination_branch_id.is_some() || i.destination_location_id.is_some();
+    let has_disposal_fields = i.proceeds.is_some() || i.disposal_percent.is_some();
+    let has_amount = i.amount.is_some();
+    let has_reversal = i.reversal_of.is_some();
+    let invalid_payload = match i.event_type.as_str() {
+        "capitalization" | "cost_adjustment" => has_transfer_target || has_disposal_fields || has_reversal,
+        "transfer" => has_amount || has_disposal_fields || has_reversal,
+        "retirement" => has_amount || has_disposal_fields || has_transfer_target || has_reversal,
+        "disposal" => has_amount || has_transfer_target || has_reversal,
+        "reversal" => has_amount || has_disposal_fields || has_transfer_target || !has_reversal,
+        _ => true,
+    };
+    if invalid_payload {
+        return Err(ApiError::Validation("lifecycle event contains fields that do not match its event type".into()));
     }
 
     let mut tx = s.pool.begin().await?;
@@ -181,8 +191,21 @@ pub async fn create_event(
     if let Some(existing) = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,created_by,created_at,posted_by,posted_at,before_snapshot,after_snapshot,amount,proceeds,disposal_percent,destination_branch_id,destination_location_id,reversal_of FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND idempotency_key=$2")
         .bind(entity).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {
         let existing_asset: Uuid = existing.get("asset_id");
-        if existing_asset != asset_id {
-            return Err(ApiError::Validation("idempotency key is already used by another asset".into()));
+        let existing_source: Option<String> = existing.get("source_reference");
+        let requested_source = i.source_reference.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned);
+        if existing_asset != asset_id
+            || existing.get::<String, _>("event_type") != i.event_type
+            || existing.get::<NaiveDate, _>("effective_date") != i.effective_date
+            || existing.get::<String, _>("reason") != i.reason.trim()
+            || existing_source != requested_source
+            || existing.get::<Option<Decimal>, _>("amount") != (if amount == Decimal::ZERO { None } else { Some(amount) })
+            || existing.get::<Option<Decimal>, _>("proceeds") != (if proceeds == Decimal::ZERO { None } else { Some(proceeds) })
+            || existing.get::<Option<Decimal>, _>("disposal_percent") != (if percent == Decimal::ZERO { None } else { Some(percent) })
+            || existing.get::<Option<Uuid>, _>("destination_branch_id") != i.destination_branch_id
+            || existing.get::<Option<Uuid>, _>("destination_location_id") != i.destination_location_id
+            || existing.get::<Option<Uuid>, _>("reversal_of") != i.reversal_of
+        {
+            return Err(ApiError::Validation("idempotency key was already used with a different lifecycle request".into()));
         }
         let view = event_view(existing);
         tx.commit().await?;
