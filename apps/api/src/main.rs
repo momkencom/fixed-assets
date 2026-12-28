@@ -59,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             CorsLayer::new()
                 .allow_origin(config.web_origin.parse::<http::HeaderValue>()?)
                 .allow_credentials(true)
-                .allow_methods([http::Method::GET, http::Method::POST, http::Method::OPTIONS])
+                .allow_methods([http::Method::GET, http::Method::POST, http::Method::PUT, http::Method::OPTIONS])
                 .allow_headers([http::header::CONTENT_TYPE]),
         )
         .layer(TraceLayer::new_for_http());
