@@ -308,7 +308,7 @@ pub async fn preview_run(
                 .unwrap_or(Decimal::ZERO);
             let closing = selected.last().map(|x| x.accumulated).unwrap_or(opening);
             total += amount;
-            let snapshot = json!({"asset_id":c.asset_id,"policy_id":c.policy_id,"basis":(c.acquisition_cost-c.residual_value).to_string(),"convention":c.convention,"rounding_scale":c.rounding_scale,"opening_accumulated":opening.to_string(),"closing_accumulated":closing.to_string(),"schedule":selected.iter().map(|x|json!({"period_start":x.period_start,"depreciation":x.depreciation.to_string(),"accumulated":x.accumulated.to_string(),"net_book_value":x.net_book_value.to_string()})).collect::<Vec<_>>()});
+            let snapshot = json!({"asset_id":c.asset_id,"policy_id":c.policy_id,"basis":(c.acquisition_cost-c.residual_value).to_string(),"convention":c.convention,"rounding_scale":c.rounding_scale,"retirement_date":c.retirement_date,"opening_accumulated":opening.to_string(),"closing_accumulated":closing.to_string(),"schedule":selected.iter().map(|x|json!({"period_start":x.period_start,"depreciation":x.depreciation.to_string(),"accumulated":x.accumulated.to_string(),"net_book_value":x.net_book_value.to_string()})).collect::<Vec<_>>()});
             lines.push((c.asset_id, c.policy_id, amount, opening, closing, snapshot));
         }
     }
