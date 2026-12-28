@@ -5,7 +5,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use sqlx::{FromRow,Row};
-use std::str::FromStr;
+use std::{collections::HashMap,str::FromStr};
 use uuid::Uuid;
 
 #[derive(Debug,Clone)]
@@ -187,6 +187,91 @@ pub async fn export_journal(State(s):State<AppState>,h:HeaderMap,Path(id):Path<U
  if count==0||debit!=credit||active!=Some(true){return Err(ApiError::Validation("journal export blocked: lines, active account mappings and balanced debit/credit totals are required".into()));}
  let row=sqlx::query_as::<_,JournalBatch>("UPDATE journal_batches SET status='exported',exported_by=$2,exported_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,currency,status,total_debit,total_credit,line_count,created_at,exported_at").bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
  tx.commit().await?;Ok(Json(row))
+}
+
+
+#[derive(Deserialize)]
+pub struct GlBalanceLineInput{pub account_id:Uuid,pub currency:String,pub debit_balance:String,pub credit_balance:String}
+#[derive(Deserialize)]
+pub struct GlBalanceImportInput{pub legal_entity_id:Uuid,pub accounting_period_id:Uuid,pub source_reference:String,pub idempotency_key:String,pub lines:Vec<GlBalanceLineInput>}
+#[derive(Serialize)]
+pub struct GlBalanceImportView{pub id:Uuid,pub legal_entity_id:Uuid,pub accounting_period_id:Uuid,pub source_reference:String,pub imported_at:DateTime<Utc>,pub line_count:i64}
+fn parse_money(value:&str,field:&str)->Result<Decimal,ApiError>{
+ let n=Decimal::from_str(value.trim()).map_err(|_|ApiError::Validation(format!("{field} must be a decimal string")))?;
+ if n<Decimal::ZERO||n.scale()>4{return Err(ApiError::Validation(format!("{field} must be non-negative with at most four decimal places")));}Ok(n)
+}
+pub async fn import_gl_balances(State(s):State<AppState>,h:HeaderMap,Json(i):Json<GlBalanceImportInput>)->Result<Json<GlBalanceImportView>,ApiError>{
+ ensure_origin(&h,&s.web_origin)?;let actor=require_permission(&s,&h,Some("reconciliation:write")).await?;
+ if i.source_reference.trim().is_empty()||i.source_reference.len()>160||i.idempotency_key.trim().is_empty()||i.idempotency_key.len()>120||i.lines.is_empty()||i.lines.len()>5000{return Err(ApiError::Validation("GL import requires source reference, idempotency key and 1–5000 lines".into()));}
+ let mut tx=s.pool.begin().await?;
+ let entity=sqlx::query("SELECT functional_currency FROM legal_entities WHERE id=$1 AND EXISTS(SELECT 1 FROM user_legal_entities WHERE legal_entity_id=$1 AND user_id=$2)")
+  .bind(i.legal_entity_id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+ let functional_currency:String=entity.get("functional_currency");
+ let period_ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_periods WHERE id=$1 AND legal_entity_id=$2)").bind(i.accounting_period_id).bind(i.legal_entity_id).fetch_one(&mut *tx).await?;
+ if !period_ok{return Err(ApiError::Validation("GL import period must belong to the selected legal entity".into()));}
+ if let Some(existing)=sqlx::query("SELECT id,source_reference,accounting_period_id,imported_at FROM gl_balance_imports WHERE legal_entity_id=$1 AND idempotency_key=$2")
+  .bind(i.legal_entity_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await?{
+  if existing.get::<String,_>("source_reference")!=i.source_reference.trim()||existing.get::<Uuid,_>("accounting_period_id")!=i.accounting_period_id{return Err(ApiError::Validation("GL import idempotency key was reused with a different source".into()));}
+  let id:Uuid=existing.get("id");let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM gl_balance_import_lines WHERE import_id=$1").bind(id).fetch_one(&mut *tx).await?;
+  let view=GlBalanceImportView{id,legal_entity_id:i.legal_entity_id,accounting_period_id:i.accounting_period_id,source_reference:i.source_reference.trim().into(),imported_at:existing.get("imported_at"),line_count:count};tx.commit().await?;return Ok(Json(view));
+ }
+ let mut seen=HashMap::new();let mut total_debit=Decimal::ZERO;let mut total_credit=Decimal::ZERO;
+ for line in &i.lines{
+  if line.currency.trim()!=functional_currency{return Err(ApiError::Validation("GL balance currency must match the legal entity functional currency".into()));}
+  let debit=parse_money(&line.debit_balance,"debit_balance")?;let credit=parse_money(&line.credit_balance,"credit_balance")?;
+  if (debit>Decimal::ZERO)==(credit>Decimal::ZERO){return Err(ApiError::Validation("each GL balance line must contain exactly one positive debit or credit balance".into()));}
+  if seen.insert(line.account_id,(debit,credit)).is_some(){return Err(ApiError::Validation("GL import contains a duplicate account".into()));}
+  let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM gl_accounts WHERE id=$1 AND legal_entity_id=$2 AND is_active)").bind(line.account_id).bind(i.legal_entity_id).fetch_one(&mut *tx).await?;
+  if !valid{return Err(ApiError::Validation("GL import accounts must be active and belong to the selected entity".into()));}
+  total_debit+=debit;total_credit+=credit;
+ }
+ if total_debit!=total_credit{return Err(ApiError::Validation(format!("trial balance is unbalanced: debit {total_debit}, credit {total_credit}")));}
+ let import_id:Uuid=sqlx::query_scalar("INSERT INTO gl_balance_imports(legal_entity_id,accounting_period_id,source_reference,idempotency_key,imported_by) VALUES($1,$2,$3,$4,$5) RETURNING id")
+  .bind(i.legal_entity_id).bind(i.accounting_period_id).bind(i.source_reference.trim()).bind(i.idempotency_key.trim()).bind(actor.id).fetch_one(&mut *tx).await?;
+ for line in &i.lines{
+  sqlx::query("INSERT INTO gl_balance_import_lines(import_id,legal_entity_id,account_id,currency,debit_balance,credit_balance) VALUES($1,$2,$3,$4,$5,$6)")
+   .bind(import_id).bind(i.legal_entity_id).bind(line.account_id).bind(line.currency.trim()).bind(parse_money(&line.debit_balance,"debit_balance")?).bind(parse_money(&line.credit_balance,"credit_balance")?).execute(&mut *tx).await?;
+ }
+ let imported_at:DateTime<Utc>=sqlx::query_scalar("SELECT imported_at FROM gl_balance_imports WHERE id=$1").bind(import_id).fetch_one(&mut *tx).await?;
+ let view=GlBalanceImportView{id:import_id,legal_entity_id:i.legal_entity_id,accounting_period_id:i.accounting_period_id,source_reference:i.source_reference.trim().into(),imported_at,line_count:i.lines.len() as i64};
+ tx.commit().await?;Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+pub struct ReconciliationInput{pub accounting_book_id:Uuid,pub accounting_period_id:Uuid,pub gl_import_id:Uuid}
+#[derive(Serialize,FromRow)]
+pub struct ReconciliationRun{pub id:Uuid,pub legal_entity_id:Uuid,pub accounting_book_id:Uuid,pub accounting_period_id:Uuid,pub gl_import_id:Uuid,pub status:String,pub matched_count:i32,pub unmatched_count:i32,pub total_difference:Decimal,pub created_at:DateTime<Utc>}
+#[derive(Serialize,FromRow)]
+pub struct ReconciliationLine{pub id:Uuid,pub run_id:Uuid,pub account_id:Uuid,pub currency:String,pub subledger_balance:Decimal,pub gl_balance:Decimal,pub difference:Decimal,pub status:String,pub source_references:Value}
+#[derive(Serialize)]
+pub struct ReconciliationView{pub run:ReconciliationRun,pub lines:Vec<ReconciliationLine>}
+pub async fn reconcile_gl(State(s):State<AppState>,h:HeaderMap,Json(i):Json<ReconciliationInput>)->Result<Json<ReconciliationView>,ApiError>{
+ ensure_origin(&h,&s.web_origin)?;let actor=require_permission(&s,&h,Some("reconciliation:write")).await?;
+ let mut tx=s.pool.begin().await?;
+ let scope=sqlx::query("SELECT b.legal_entity_id,b.currency,p.ends_on,gi.accounting_period_id FROM accounting_books b JOIN accounting_periods p ON p.id=$2 AND p.legal_entity_id=b.legal_entity_id JOIN gl_balance_imports gi ON gi.id=$3 AND gi.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=b.legal_entity_id AND ue.user_id=$4)")
+ .bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.gl_import_id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+ let entity:Uuid=scope.get("legal_entity_id");let currency:String=scope.get("currency");let period_end:NaiveDate=scope.get("ends_on");let import_period:Uuid=scope.get("accounting_period_id");
+ if import_period!=i.accounting_period_id{return Err(ApiError::Validation("GL balance import and reconciliation must use the same accounting period".into()));}
+ let import_currencies:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM gl_balance_import_lines WHERE import_id=$1 AND currency<>$2)").bind(i.gl_import_id).bind(&currency).fetch_one(&mut *tx).await?;
+ if !import_currencies{return Err(ApiError::Validation("GL import currency must match the accounting book currency".into()));}
+ let mut balances:HashMap<Uuid,(Decimal,Decimal,Value)>=HashMap::new();
+ let sub=sqlx::query("SELECT l.account_id,SUM(l.debit-l.credit) AS balance,ARRAY_AGG(DISTINCT b.id) AS batch_ids FROM journal_lines l JOIN journal_batches b ON b.id=l.journal_batch_id JOIN accounting_periods p ON p.id=b.accounting_period_id WHERE b.accounting_book_id=$1 AND b.status='exported' AND p.ends_on<=$2 GROUP BY l.account_id")
+  .bind(i.accounting_book_id).bind(period_end).fetch_all(&mut *tx).await?;
+ for row in sub{let account:Uuid=row.get("account_id");let value:Decimal=row.get("balance");let batches:Vec<Uuid>=row.get("batch_ids");balances.insert(account,(value,Decimal::ZERO,json!(batches)));}
+ let gl=sqlx::query("SELECT account_id,debit_balance-credit_balance AS balance FROM gl_balance_import_lines WHERE import_id=$1").bind(i.gl_import_id).fetch_all(&mut *tx).await?;
+ for row in gl{let account:Uuid=row.get("account_id");let value:Decimal=row.get("balance");let entry=balances.entry(account).or_insert((Decimal::ZERO,Decimal::ZERO,json!([])));entry.1=value;}
+ let mut matched=0i32;let mut unmatched=0i32;let mut total_difference=Decimal::ZERO;
+ let run_id:Uuid=sqlx::query_scalar("INSERT INTO reconciliation_runs(legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,created_by) VALUES($1,$2,$3,$4,$5) RETURNING id")
+  .bind(entity).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.gl_import_id).bind(actor.id).fetch_one(&mut *tx).await?;
+ for (account,(subledger,gl_balance,refs)) in balances{
+  let difference=subledger-gl_balance;let status=if difference==Decimal::ZERO{matched+=1;"matched"}else{unmatched+=1;total_difference+=difference.abs();"unmatched"};
+  sqlx::query("INSERT INTO reconciliation_lines(run_id,legal_entity_id,account_id,currency,subledger_balance,gl_balance,difference,status,source_references) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+   .bind(run_id).bind(entity).bind(account).bind(&currency).bind(subledger).bind(gl_balance).bind(difference).bind(status).bind(refs).execute(&mut *tx).await?;
+ }
+ let run=sqlx::query_as::<_,ReconciliationRun>("UPDATE reconciliation_runs SET matched_count=$2,unmatched_count=$3,total_difference=$4 WHERE id=$1 RETURNING id,legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,status,matched_count,unmatched_count,total_difference,created_at")
+  .bind(run_id).bind(matched).bind(unmatched).bind(total_difference).fetch_one(&mut *tx).await?;
+ let lines=sqlx::query_as::<_,ReconciliationLine>("SELECT id,run_id,account_id,currency,subledger_balance,gl_balance,difference,status,source_references FROM reconciliation_lines WHERE run_id=$1 ORDER BY account_id").bind(run_id).fetch_all(&mut *tx).await?;
+ tx.commit().await?;Ok(Json(ReconciliationView{run,lines}))
 }
 
 #[derive(Serialize,FromRow)]
