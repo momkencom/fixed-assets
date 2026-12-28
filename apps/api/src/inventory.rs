@@ -17,20 +17,13 @@ enum DiscrepancyKind {
     CustodyMismatch,
 }
 fn classify_observation(
-    eb: Option<&str>,
-    el: Option<&str>,
-    ec: Option<&str>,
-    ob: Option<&str>,
-    ol: Option<&str>,
-    oc: Option<&str>,
-) -> Option<DiscrepancyKind> {
-    if eb != ob || el != ol {
-        Some(DiscrepancyKind::Moved)
-    } else if ec != oc {
-        Some(DiscrepancyKind::CustodyMismatch)
-    } else {
-        None
-    }
+    eb: Option<&str>, el: Option<&str>, ec: Option<&str>,
+    ob: Option<&str>, ol: Option<&str>, oc: Option<&str>,
+) -> Vec<DiscrepancyKind> {
+    let mut kinds = Vec::new();
+    if eb != ob || el != ol { kinds.push(DiscrepancyKind::Moved); }
+    if ec != oc { kinds.push(DiscrepancyKind::CustodyMismatch); }
+    kinds
 }
 
 #[derive(Deserialize)]
@@ -68,7 +61,7 @@ pub async fn assign_custody(
   .bind(asset).bind(i.legal_entity_id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     let _ = asset_row;
     if let Some(uid) = i.custodian_user_id {
-        let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)").bind(uid).bind(i.legal_entity_id).fetch_one(&mut *tx).await?;
+        let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_legal_entities ue JOIN users u ON u.id=ue.user_id AND u.is_active WHERE ue.user_id=$1 AND ue.legal_entity_id=$2)").bind(uid).bind(i.legal_entity_id).fetch_one(&mut *tx).await?;
         if !ok {
             return Err(ApiError::Validation(
                 "custodian must belong to the asset legal entity".into(),
@@ -254,7 +247,10 @@ pub async fn capture_scan(
         ));
     }
     if let Some(existing)=sqlx::query_as::<_,ScanAttempt>("SELECT id,campaign_id,client_event_id,raw_identifier,asset_id,scan_status,observed_branch_id,observed_location_id,observed_custodian_user_id,scanned_at,note FROM inventory_scan_attempts WHERE campaign_id=$1 AND client_event_id=$2").bind(campaign).bind(client).fetch_optional(&mut *tx).await?{
-  if existing.raw_identifier!=raw{return Err(ApiError::Validation("client_event_id was reused for another scan".into()));}tx.commit().await?;return Ok(Json(existing));
+  if existing.raw_identifier!=raw || existing.observed_branch_id!=i.observed_branch_id || existing.observed_location_id!=i.observed_location_id || existing.observed_custodian_user_id!=i.observed_custodian_user_id || existing.note!=i.note.as_deref().unwrap_or("") {
+    return Err(ApiError::Validation("client_event_id was reused with a different scan payload".into()));
+  }
+  tx.commit().await?;return Ok(Json(existing));
  }
     if let Some(b) = i.observed_branch_id {
         let ok: bool = sqlx::query_scalar(
@@ -269,6 +265,9 @@ pub async fn capture_scan(
                 "observed branch is outside campaign entity".into(),
             ));
         }
+    }
+    if i.observed_location_id.is_some() && i.observed_branch_id.is_none() {
+        return Err(ApiError::Validation("observed_branch_id is required when an observed location is supplied".into()));
     }
     if let Some(l) = i.observed_location_id {
         let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM locations l JOIN branches b ON b.id=l.branch_id WHERE l.id=$1 AND b.legal_entity_id=$2 AND ($3::uuid IS NULL OR l.branch_id=$3))").bind(l).bind(entity).bind(i.observed_branch_id).fetch_one(&mut *tx).await?;
@@ -340,19 +339,13 @@ pub async fn complete_campaign(
             let oc = scan
                 .get::<Option<Uuid>, _>("observed_custodian_user_id")
                 .map(|v| v.to_string());
-            if let Some(kind) = classify_observation(
-                eb.as_deref(),
-                el.as_deref(),
-                ec.as_deref(),
-                ob.as_deref(),
-                ol.as_deref(),
-                oc.as_deref(),
-            ) {
-                let label = match kind {
-                    DiscrepancyKind::Moved => "moved",
-                    DiscrepancyKind::CustodyMismatch => "custody_mismatch",
-                };
-                sqlx::query("INSERT INTO inventory_discrepancies(campaign_id,legal_entity_id,asset_id,discrepancy_type,expected_snapshot,observed_snapshot) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(campaign_id,asset_id,discrepancy_type) DO NOTHING").bind(id).bind(entity).bind(aid).bind(label).bind(json!({"branch_id":eb,"location_id":el,"custodian_user_id":ec})).bind(json!({"branch_id":ob,"location_id":ol,"custodian_user_id":oc})).execute(&mut *tx).await?;
+            for kind in classify_observation(eb.as_deref(),el.as_deref(),ec.as_deref(),ob.as_deref(),ol.as_deref(),oc.as_deref()) {
+                let label = match kind { DiscrepancyKind::Moved => "moved", DiscrepancyKind::CustodyMismatch => "custody_mismatch" };
+                sqlx::query("INSERT INTO inventory_discrepancies(campaign_id,legal_entity_id,asset_id,discrepancy_type,expected_snapshot,observed_snapshot) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(campaign_id,asset_id,discrepancy_type) DO NOTHING")
+                    .bind(id).bind(entity).bind(aid).bind(label)
+                    .bind(json!({"branch_id":eb,"location_id":el,"custodian_user_id":ec}))
+                    .bind(json!({"branch_id":ob,"location_id":ol,"custodian_user_id":oc}))
+                    .execute(&mut *tx).await?;
             }
         } else {
             sqlx::query("INSERT INTO inventory_discrepancies(campaign_id,legal_entity_id,asset_id,discrepancy_type,expected_snapshot) VALUES($1,$2,$3,'missing',$4) ON CONFLICT(campaign_id,asset_id,discrepancy_type) DO NOTHING").bind(id).bind(entity).bind(aid).bind(json!({"branch_id":branch,"location_id":a.get::<Option<Uuid>,_>("location_id"),"custodian_user_id":a.get::<Option<Uuid>,_>("custodian")})).execute(&mut *tx).await?;
@@ -440,7 +433,7 @@ mod reconciliation_tests {
     fn identifies_moved_assets() {
         assert_eq!(
             classify_observation(Some("b"), Some("r1"), None, Some("b"), Some("r2"), None),
-            Some(DiscrepancyKind::Moved)
+            vec![DiscrepancyKind::Moved]
         );
     }
     #[test]
@@ -454,8 +447,12 @@ mod reconciliation_tests {
                 Some("r1"),
                 Some("u2")
             ),
-            Some(DiscrepancyKind::CustodyMismatch)
+            vec![DiscrepancyKind::CustodyMismatch]
         );
+    }
+    #[test]
+    fn records_location_and_custody_mismatches_independently() {
+        assert_eq!(classify_observation(Some("b"),Some("r1"),Some("u1"),Some("b"),Some("r2"),Some("u2")),vec![DiscrepancyKind::Moved,DiscrepancyKind::CustodyMismatch]);
     }
     #[test]
     fn matching_observation_has_no_discrepancy() {
@@ -468,7 +465,7 @@ mod reconciliation_tests {
                 Some("r1"),
                 Some("u1")
             ),
-            None
+            Vec::<DiscrepancyKind>::new()
         );
     }
 }
