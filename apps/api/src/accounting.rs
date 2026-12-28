@@ -418,6 +418,7 @@ mod tests {
         c.useful_life_months = 12;
         let rows = schedule(&c);
         let total: Decimal = rows.iter().map(|x| x.depreciation).sum();
+        assert_eq!(rows.len(), 12, "an exact 12-month term must not create a zero-value 13th period");
         assert_eq!(total, Decimal::from(1200));
         assert!(rows.iter().all(|x| x.depreciation >= Decimal::ZERO));
         assert!(rows.last().unwrap().net_book_value >= c.residual_value);
