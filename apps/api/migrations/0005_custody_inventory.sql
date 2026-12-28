@@ -68,3 +68,46 @@ $$;
 CREATE TRIGGER inventory_resolutions_immutable
 BEFORE UPDATE OR DELETE ON inventory_discrepancy_resolutions
 FOR EACH ROW EXECUTE FUNCTION prevent_inventory_resolution_mutation();
+
+CREATE FUNCTION prevent_custody_history_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+ RAISE EXCEPTION 'custody history is append-only';
+END;
+$$;
+CREATE TRIGGER asset_custody_history_append_only
+BEFORE UPDATE OR DELETE ON asset_custody_events
+FOR EACH ROW EXECUTE FUNCTION prevent_custody_history_mutation();
+
+CREATE FUNCTION prevent_inventory_scan_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+ RAISE EXCEPTION 'inventory scan attempts are append-only';
+END;
+$$;
+CREATE TRIGGER inventory_scan_attempts_append_only
+BEFORE UPDATE OR DELETE ON inventory_scan_attempts
+FOR EACH ROW EXECUTE FUNCTION prevent_inventory_scan_mutation();
+
+CREATE FUNCTION protect_inventory_discrepancy_history() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='DELETE' THEN
+  RAISE EXCEPTION 'inventory discrepancy history cannot be deleted';
+ END IF;
+ IF NEW.campaign_id IS DISTINCT FROM OLD.campaign_id
+ OR NEW.legal_entity_id IS DISTINCT FROM OLD.legal_entity_id
+ OR NEW.asset_id IS DISTINCT FROM OLD.asset_id
+ OR NEW.discrepancy_type IS DISTINCT FROM OLD.discrepancy_type
+ OR NEW.expected_snapshot IS DISTINCT FROM OLD.expected_snapshot
+ OR NEW.observed_snapshot IS DISTINCT FROM OLD.observed_snapshot
+ OR NEW.created_at IS DISTINCT FROM OLD.created_at
+ OR OLD.status <> 'open' OR NEW.status <> 'resolved' THEN
+  RAISE EXCEPTION 'only open-to-resolved discrepancy transitions are allowed';
+ END IF;
+ RETURN NEW;
+END;
+$$;
+CREATE TRIGGER inventory_discrepancies_audited_resolution
+BEFORE UPDATE OR DELETE ON inventory_discrepancies
+FOR EACH ROW EXECUTE FUNCTION protect_inventory_discrepancy_history();
