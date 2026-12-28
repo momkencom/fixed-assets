@@ -33,7 +33,7 @@ pub async fn create_user(
     Json(input): Json<CreateUserInput>,
 ) -> Result<Json<UserSummary>, ApiError> {
     ensure_origin(&headers, &state.web_origin)?;
-    require_permission(&state, &headers, Some("users:write")).await?;
+    let actor = require_permission(&state, &headers, Some("users:write")).await?;
     let username = input.username.trim().to_lowercase();
     if !(3..=80).contains(&username.len()) || input.password.len() < 12 {
         return Err(ApiError::Validation(
@@ -68,14 +68,15 @@ pub async fn create_user(
     }
 
     for entity_id in input.legal_entity_ids {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM legal_entities WHERE id=$1)",
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)",
         )
+        .bind(actor.id)
         .bind(entity_id)
         .fetch_one(&mut *tx)
         .await?;
-        if !exists {
-            return Err(ApiError::Validation("unknown legal entity in access list".into()));
+        if !allowed {
+            return Err(ApiError::Forbidden);
         }
         sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
             .bind(user_id)
