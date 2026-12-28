@@ -6,7 +6,7 @@ edition = "2021"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["macros", "multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
-calamine = "0.26"
+calamine = "0.41.0"
 csv = "1"
 rust_decimal = { version = "1", features = ["serde"] }
 http = "1"
