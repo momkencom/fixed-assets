@@ -1,3 +1,206 @@
+use crate::{auth::{ensure_origin,require_permission},db::AppState,error::ApiError};
+use axum::{extract::{Path,Query,State},http::HeaderMap,Json};
+use chrono::{DateTime,NaiveDate,Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize,Serialize};
+use serde_json::{json,Value};
+use sqlx::{FromRow,Row};
+use std::str::FromStr;
+use uuid::Uuid;
+
+#[derive(Debug,Clone)]
+struct DraftLine{account_id:Uuid,asset_id:Option<Uuid>,debit:Decimal,credit:Decimal,description:String,dimensions:Value}
+fn validate_line(debit:Decimal,credit:Decimal)->Result<(),ApiError>{
+ if debit<Decimal::ZERO||credit<Decimal::ZERO||((debit>Decimal::ZERO)==(credit>Decimal::ZERO)){
+  return Err(ApiError::Validation("each journal line must contain exactly one positive debit or credit".into()));
+ }
+ Ok(())
+}
+fn journal_totals(lines:&[DraftLine])->Result<(Decimal,Decimal),ApiError>{
+ if lines.is_empty(){return Err(ApiError::Validation("journal must contain at least one line".into()));}
+ let mut debit=Decimal::ZERO;let mut credit=Decimal::ZERO;
+ for line in lines{validate_line(line.debit,line.credit)?;debit+=line.debit;credit+=line.credit;}
+ if debit!=credit{return Err(ApiError::Validation(format!("journal is not balanced: debit {debit} differs from credit {credit}")));}
+ Ok((debit,credit))
+}
+fn push_pair(lines:&mut Vec<DraftLine>,debit_account:Uuid,credit_account:Uuid,asset:Option<Uuid>,amount:Decimal,description:&str){
+ if amount<=Decimal::ZERO{return;}
+ lines.push(DraftLine{account_id:debit_account,asset_id:asset,debit:amount,credit:Decimal::ZERO,description:description.into(),dimensions:json!({})});
+ lines.push(DraftLine{account_id:credit_account,asset_id:asset,debit:Decimal::ZERO,credit:amount,description:description.into(),dimensions:json!({})});
+}
+fn require_mapping_account(row:&sqlx::postgres::PgRow,key:&str)->Result<Uuid,ApiError>{
+ row.try_get::<Option<Uuid>,_>(key)?.ok_or_else(||ApiError::Validation(format!("GL mapping is missing required account: {key}")))
+}
+
+#[derive(Deserialize)]
+pub struct GlAccountInput{pub legal_entity_id:Uuid,pub code:String,pub name:String,pub account_type:String}
+#[derive(Serialize,FromRow)]
+pub struct GlAccount{pub id:Uuid,pub legal_entity_id:Uuid,pub code:String,pub name:String,pub account_type:String,pub is_active:bool}
+pub async fn create_account(State(s):State<AppState>,h:HeaderMap,Json(i):Json<GlAccountInput>)->Result<Json<GlAccount>,ApiError>{
+ ensure_origin(&h,&s.web_origin)?;let actor=require_permission(&s,&h,Some("gl:write")).await?;
+ let code=i.code.trim().to_uppercase();let name=i.name.trim();
+ if code.is_empty()||code.len()>40||name.is_empty()||name.len()>200||!["asset","liability","equity","revenue","expense"].contains(&i.account_type.as_str()){
+  return Err(ApiError::Validation("account code, name and valid account_type are required".into()));
+ }
+ let row=sqlx::query_as::<_,GlAccount>("INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM user_legal_entities WHERE legal_entity_id=$1 AND user_id=$5) RETURNING id,legal_entity_id,code,name,account_type,is_active")
+ .bind(i.legal_entity_id).bind(code).bind(name).bind(i.account_type).bind(actor.id).fetch_optional(&s.pool).await?.ok_or(ApiError::Forbidden)?;
+ Ok(Json(row))
+}
+#[derive(Deserialize)]
+pub struct AccountQuery{pub legal_entity_id:Uuid}
+pub async fn list_accounts(State(s):State<AppState>,h:HeaderMap,Query(q):Query<AccountQuery>)->Result<Json<Vec<GlAccount>>,ApiError>{
+ let actor=require_permission(&s,&h,Some("gl:read")).await?;
+ let rows=sqlx::query_as::<_,GlAccount>("SELECT a.id,a.legal_entity_id,a.code,a.name,a.account_type,a.is_active FROM gl_accounts a JOIN user_legal_entities ue ON ue.legal_entity_id=a.legal_entity_id WHERE ue.user_id=$1 AND a.legal_entity_id=$2 ORDER BY a.code")
+ .bind(actor.id).bind(q.legal_entity_id).fetch_all(&s.pool).await?;Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct MappingInput{
+ pub legal_entity_id:Uuid,pub accounting_book_id:Uuid,pub event_type:String,pub effective_from:NaiveDate,
+ pub fixed_asset_account_id:Option<Uuid>,pub accumulated_depreciation_account_id:Option<Uuid>,
+ pub depreciation_expense_account_id:Option<Uuid>,pub offset_account_id:Option<Uuid>,
+ pub proceeds_account_id:Option<Uuid>,pub gain_account_id:Option<Uuid>,pub loss_account_id:Option<Uuid>
+}
+#[derive(Serialize,FromRow)]
+pub struct GlMapping{pub id:Uuid,pub legal_entity_id:Uuid,pub accounting_book_id:Uuid,pub event_type:String,pub effective_from:NaiveDate,pub is_active:bool}
+pub async fn create_mapping(State(s):State<AppState>,h:HeaderMap,Json(i):Json<MappingInput>)->Result<Json<GlMapping>,ApiError>{
+ ensure_origin(&h,&s.web_origin)?;let actor=require_permission(&s,&h,Some("gl:write")).await?;
+ if !["depreciation","capitalization","cost_adjustment","disposal","retirement"].contains(&i.event_type.as_str()){return Err(ApiError::Validation("unsupported GL mapping event_type".into()));}
+ let required:Vec<Uuid>=match i.event_type.as_str(){
+  "depreciation"=>vec![i.accumulated_depreciation_account_id.ok_or_else(||ApiError::Validation("accumulated depreciation account is required".into()))?,i.depreciation_expense_account_id.ok_or_else(||ApiError::Validation("depreciation expense account is required".into()))?],
+  "capitalization"|"cost_adjustment"=>vec![i.fixed_asset_account_id.ok_or_else(||ApiError::Validation("fixed asset account is required".into()))?,i.offset_account_id.ok_or_else(||ApiError::Validation("offset account is required".into()))?],
+  _=>vec![i.fixed_asset_account_id.ok_or_else(||ApiError::Validation("fixed asset account is required".into()))?,i.accumulated_depreciation_account_id.ok_or_else(||ApiError::Validation("accumulated depreciation account is required".into()))?,i.proceeds_account_id.ok_or_else(||ApiError::Validation("proceeds account is required".into()))?,i.gain_account_id.ok_or_else(||ApiError::Validation("gain account is required".into()))?,i.loss_account_id.ok_or_else(||ApiError::Validation("loss account is required".into()))?]
+ };
+ let mut tx=s.pool.begin().await?;
+ let book_ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_books b JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND b.legal_entity_id=$2 AND ue.user_id=$3 AND b.is_active)")
+ .bind(i.accounting_book_id).bind(i.legal_entity_id).bind(actor.id).fetch_one(&mut *tx).await?;
+ if !book_ok{return Err(ApiError::NotFound);}
+ for account in required{let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM gl_accounts WHERE id=$1 AND legal_entity_id=$2 AND is_active)").bind(account).bind(i.legal_entity_id).fetch_one(&mut *tx).await?;if !ok{return Err(ApiError::Validation("all mapped accounts must be active and belong to the same legal entity".into()));}}
+ let row=sqlx::query_as::<_,GlMapping>("INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,effective_from,fixed_asset_account_id,accumulated_depreciation_account_id,depreciation_expense_account_id,offset_account_id,proceeds_account_id,gain_account_id,loss_account_id,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id,legal_entity_id,accounting_book_id,event_type,effective_from,is_active")
+ .bind(i.legal_entity_id).bind(i.accounting_book_id).bind(i.event_type).bind(i.effective_from).bind(i.fixed_asset_account_id).bind(i.accumulated_depreciation_account_id).bind(i.depreciation_expense_account_id).bind(i.offset_account_id).bind(i.proceeds_account_id).bind(i.gain_account_id).bind(i.loss_account_id).bind(actor.id).fetch_one(&mut *tx).await?;
+ tx.commit().await?;Ok(Json(row))
+}
+
+#[derive(Deserialize)]
+pub struct JournalPreviewInput{pub source_type:String,pub source_id:Uuid,pub accounting_book_id:Option<Uuid>,pub idempotency_key:String}
+#[derive(Serialize,FromRow)]
+pub struct JournalBatch{pub id:Uuid,pub legal_entity_id:Uuid,pub accounting_book_id:Uuid,pub accounting_period_id:Uuid,pub source_type:String,pub source_id:Uuid,pub currency:String,pub status:String,pub total_debit:Decimal,pub total_credit:Decimal,pub line_count:i32,pub created_at:DateTime<Utc>,pub exported_at:Option<DateTime<Utc>>}
+#[derive(Serialize,FromRow)]
+pub struct JournalLine{pub id:Uuid,pub journal_batch_id:Uuid,pub line_number:i32,pub account_id:Uuid,pub asset_id:Option<Uuid>,pub debit:Decimal,pub credit:Decimal,pub currency:String,pub dimensions:Value,pub description:String}
+#[derive(Serialize)]
+pub struct JournalView{pub batch:JournalBatch,pub lines:Vec<JournalLine>}
+
+async fn load_journal(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,id:Uuid)->Result<JournalView,ApiError>{
+ let batch=sqlx::query_as::<_,JournalBatch>("SELECT id,legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,currency,status,total_debit,total_credit,line_count,created_at,exported_at FROM journal_batches WHERE id=$1")
+ .bind(id).fetch_one(&mut **tx).await?;
+ let lines=sqlx::query_as::<_,JournalLine>("SELECT id,journal_batch_id,line_number,account_id,asset_id,debit,credit,currency,dimensions,description FROM journal_lines WHERE journal_batch_id=$1 ORDER BY line_number")
+ .bind(id).fetch_all(&mut **tx).await?;Ok(JournalView{batch,lines})
+}
+async fn active_mapping(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,book:Uuid,event_type:&str,date:NaiveDate)->Result<sqlx::postgres::PgRow,ApiError>{
+ sqlx::query("SELECT m.* FROM asset_gl_mappings m WHERE m.accounting_book_id=$1 AND m.event_type=$2 AND m.is_active AND m.effective_from<=$3 ORDER BY m.effective_from DESC LIMIT 1")
+ .bind(book).bind(event_type).bind(date).fetch_optional(&mut **tx).await?.ok_or_else(||ApiError::Validation(format!("no active GL mapping for {event_type} on {date}")))
+}
+
+pub async fn preview_journal(State(s):State<AppState>,h:HeaderMap,Json(i):Json<JournalPreviewInput>)->Result<Json<JournalView>,ApiError>{
+ ensure_origin(&h,&s.web_origin)?;let actor=require_permission(&s,&h,Some("gl:write")).await?;
+ if !["depreciation_run","lifecycle_event"].contains(&i.source_type.as_str())||i.idempotency_key.trim().is_empty()||i.idempotency_key.len()>120{return Err(ApiError::Validation("source_type and idempotency_key are invalid".into()));}
+ let mut tx=s.pool.begin().await?;
+ let (entity,book,period,currency,effective,event_type,reversal_of,status)=if i.source_type=="depreciation_run"{
+  let row=sqlx::query("SELECT r.legal_entity_id,r.accounting_book_id,r.accounting_period_id,r.currency,p.starts_on,r.status,NULL::varchar AS event_type,NULL::uuid AS reversal_of FROM depreciation_runs r JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE r.id=$1")
+   .bind(i.source_id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+  (row.get("legal_entity_id"),row.get("accounting_book_id"),row.get("accounting_period_id"),row.get::<String,_>("currency"),row.get("starts_on"),"depreciation".to_string(),None,row.get::<String,_>("status"))
+ }else{
+  let book=i.accounting_book_id.ok_or_else(||ApiError::Validation("accounting_book_id is required for lifecycle journal preview".into()))?;
+  let row=sqlx::query("SELECT e.legal_entity_id,e.accounting_period_id,e.effective_date,e.event_type,e.reversal_of,e.status,b.currency FROM asset_lifecycle_events e JOIN asset_lifecycle_book_entries le ON le.event_id=e.id AND le.accounting_book_id=$2 JOIN accounting_books b ON b.id=le.accounting_book_id WHERE e.id=$1")
+   .bind(i.source_id).bind(book).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+  (row.get("legal_entity_id"),book,row.get("accounting_period_id"),row.get::<String,_>("currency"),row.get("effective_date"),row.get("event_type"),row.get("reversal_of"),row.get("status"))
+ };
+ let entity_access:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)").bind(actor.id).bind(entity).fetch_one(&mut *tx).await?;
+ if !entity_access{return Err(ApiError::NotFound);}
+ if status!="posted"{return Err(ApiError::Validation("only posted subledger transactions can be journalized".into()));}
+ if let Some(existing)=sqlx::query_scalar::<_,Uuid>("SELECT id FROM journal_batches WHERE legal_entity_id=$1 AND idempotency_key=$2").bind(entity).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await?{
+  let view=load_journal(&mut tx,existing).await?;if view.batch.source_type!=i.source_type||view.batch.source_id!=i.source_id||view.batch.accounting_book_id!=book{return Err(ApiError::Validation("journal idempotency key was used for another source".into()));}tx.commit().await?;return Ok(Json(view));
+ }
+ if let Some(existing)=sqlx::query_scalar::<_,Uuid>("SELECT id FROM journal_batches WHERE accounting_book_id=$1 AND source_type=$2 AND source_id=$3").bind(book).bind(&i.source_type).bind(i.source_id).fetch_optional(&mut *tx).await?{
+  let view=load_journal(&mut tx,existing).await?;tx.commit().await?;return Ok(Json(view));
+ }
+ let mut lines:Vec<DraftLine>=Vec::new();
+ if i.source_type=="depreciation_run"{
+  let m=active_mapping(&mut tx,book,"depreciation",effective).await?;
+  let debit=require_mapping_account(&m,"depreciation_expense_account_id")?;let credit=require_mapping_account(&m,"accumulated_depreciation_account_id")?;
+  let source_lines=sqlx::query("SELECT asset_id,depreciation_amount FROM depreciation_run_lines WHERE run_id=$1 ORDER BY asset_id").bind(i.source_id).fetch_all(&mut *tx).await?;
+  for row in source_lines{let amount:Decimal=row.get("depreciation_amount");let asset:Uuid=row.get("asset_id");push_pair(&mut lines,debit,credit,Some(asset),amount,"Depreciation expense");}
+ }else if event_type=="reversal"{
+  let original=reversal_of.ok_or(ApiError::Internal)?;
+  let original_batch=sqlx::query("SELECT id FROM journal_batches WHERE source_type='lifecycle_event' AND source_id=$1 AND accounting_book_id=$2")
+   .bind(original).bind(book).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::Validation("export or preview the original lifecycle journal before previewing its reversal".into()))?;
+  let original_id:Uuid=original_batch.get("id");
+  let rows=sqlx::query("SELECT account_id,asset_id,debit,credit,description,dimensions FROM journal_lines WHERE journal_batch_id=$1 ORDER BY line_number").bind(original_id).fetch_all(&mut *tx).await?;
+  for row in rows{lines.push(DraftLine{account_id:row.get("account_id"),asset_id:row.get("asset_id"),debit:row.get("credit"),credit:row.get("debit"),description:format!("Reversal: {}",row.get::<String,_>("description")),dimensions:row.get("dimensions")});}
+ }else{
+  if event_type=="transfer"{return Err(ApiError::Validation("transfers do not create financial journal entries".into()));}
+  let m=active_mapping(&mut tx,book,&event_type,effective).await?;
+  let entry=sqlx::query("SELECT asset_id,cost_delta,accumulated_depreciation_delta,proceeds,carrying_value_delta FROM asset_lifecycle_book_entries WHERE event_id=$1 AND accounting_book_id=$2")
+   .bind(i.source_id).bind(book).fetch_one(&mut *tx).await?;
+  let asset:Uuid=entry.get("asset_id");let cost_delta:Decimal=entry.get("cost_delta");let accum_delta:Decimal=entry.get("accumulated_depreciation_delta");let proceeds:Decimal=entry.get("proceeds");let carrying_delta:Decimal=entry.get("carrying_value_delta");
+  match event_type.as_str(){
+   "capitalization"|"cost_adjustment"=>{
+    let fixed=require_mapping_account(&m,"fixed_asset_account_id")?;let offset=require_mapping_account(&m,"offset_account_id")?;
+    if cost_delta>Decimal::ZERO{push_pair(&mut lines,fixed,offset,Some(asset),cost_delta,"Asset capitalization / cost adjustment");}
+    else if cost_delta<Decimal::ZERO{push_pair(&mut lines,offset,fixed,Some(asset),-cost_delta,"Asset cost reduction");}
+   }
+   "disposal"|"retirement"=>{
+    let fixed=require_mapping_account(&m,"fixed_asset_account_id")?;let accum=require_mapping_account(&m,"accumulated_depreciation_account_id")?;
+    let proceeds_account=require_mapping_account(&m,"proceeds_account_id")?;let gain=require_mapping_account(&m,"gain_account_id")?;let loss=require_mapping_account(&m,"loss_account_id")?;
+    if accum_delta<Decimal::ZERO{lines.push(DraftLine{account_id:accum,asset_id:Some(asset),debit:-accum_delta,credit:Decimal::ZERO,description:"Remove accumulated depreciation".into(),dimensions:json!({})});}
+    if proceeds>Decimal::ZERO{lines.push(DraftLine{account_id:proceeds_account,asset_id:Some(asset),debit:proceeds,credit:Decimal::ZERO,description:"Disposal proceeds".into(),dimensions:json!({})});}
+    if cost_delta<Decimal::ZERO{lines.push(DraftLine{account_id:fixed,asset_id:Some(asset),debit:Decimal::ZERO,credit:-cost_delta,description:"Remove asset cost".into(),dimensions:json!({})});}
+    if carrying_delta<Decimal::ZERO{lines.push(DraftLine{account_id:loss,asset_id:Some(asset),debit:-carrying_delta,credit:Decimal::ZERO,description:"Loss on disposal".into(),dimensions:json!({})});}
+    if carrying_delta>Decimal::ZERO{lines.push(DraftLine{account_id:gain,asset_id:Some(asset),debit:Decimal::ZERO,credit:carrying_delta,description:"Gain on disposal".into(),dimensions:json!({})});}
+   }
+   _=>return Err(ApiError::Validation("unsupported lifecycle event for GL journal".into()))
+  }
+ }
+ let (debit,credit)=journal_totals(&lines)?;
+ let batch=sqlx::query_as::<_,JournalBatch>("INSERT INTO journal_batches(legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,idempotency_key,currency,total_debit,total_credit,line_count,snapshot,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id,legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,currency,status,total_debit,total_credit,line_count,created_at,exported_at")
+ .bind(entity).bind(book).bind(period).bind(&i.source_type).bind(i.source_id).bind(i.idempotency_key.trim()).bind(&currency).bind(debit).bind(credit).bind(lines.len() as i32).bind(json!({"source_type":i.source_type,"source_id":i.source_id,"effective_date":effective})).bind(actor.id).fetch_one(&mut *tx).await?;
+ for (index,line) in lines.iter().enumerate(){
+  sqlx::query("INSERT INTO journal_lines(journal_batch_id,legal_entity_id,line_number,account_id,asset_id,debit,credit,currency,dimensions,description) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+   .bind(batch.id).bind(entity).bind(index as i32+1).bind(line.account_id).bind(line.asset_id).bind(line.debit).bind(line.credit).bind(&currency).bind(&line.dimensions).bind(&line.description).execute(&mut *tx).await?;
+ }
+ let view=load_journal(&mut tx,batch.id).await?;tx.commit().await?;Ok(Json(view))
+}
+
+pub async fn get_journal(State(s):State<AppState>,h:HeaderMap,Path(id):Path<Uuid>)->Result<Json<JournalView>,ApiError>{
+ let actor=require_permission(&s,&h,Some("gl:read")).await?;let mut tx=s.pool.begin().await?;
+ let entity:Option<Uuid>=sqlx::query_scalar("SELECT legal_entity_id FROM journal_batches WHERE id=$1 AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=journal_batches.legal_entity_id AND ue.user_id=$2)").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?;
+ if entity.is_none(){return Err(ApiError::NotFound);}let view=load_journal(&mut tx,id).await?;tx.commit().await?;Ok(Json(view))
+}
+pub async fn export_journal(State(s):State<AppState>,h:HeaderMap,Path(id):Path<Uuid>)->Result<Json<JournalBatch>,ApiError>{
+ ensure_origin(&h,&s.web_origin)?;let actor=require_permission(&s,&h,Some("gl:write")).await?;let mut tx=s.pool.begin().await?;
+ let batch=sqlx::query("SELECT b.*,p.status AS period_status FROM journal_batches b JOIN accounting_periods p ON p.id=b.accounting_period_id WHERE b.id=$1 AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=b.legal_entity_id AND ue.user_id=$2) FOR UPDATE OF b")
+  .bind(id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+ if batch.get::<String,_>("status")=="exported"{let row=sqlx::query_as::<_,JournalBatch>("SELECT id,legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,currency,status,total_debit,total_credit,line_count,created_at,exported_at FROM journal_batches WHERE id=$1").bind(id).fetch_one(&mut *tx).await?;tx.commit().await?;return Ok(Json(row));}
+ if batch.get::<String,_>("period_status")!="open"{return Err(ApiError::Validation("journal export requires an open accounting period".into()));}
+ let totals=sqlx::query("SELECT COALESCE(SUM(debit),0) AS debit,COALESCE(SUM(credit),0) AS credit,COUNT(*)::int AS line_count,BOOL_AND(a.is_active) AS all_accounts_active FROM journal_lines l JOIN gl_accounts a ON a.id=l.account_id WHERE l.journal_batch_id=$1").bind(id).fetch_one(&mut *tx).await?;
+ let debit:Decimal=totals.get("debit");let credit:Decimal=totals.get("credit");let count:i32=totals.get("line_count");let active:Option<bool>=totals.get("all_accounts_active");
+ if count==0||debit!=credit||active!=Some(true){return Err(ApiError::Validation("journal export blocked: lines, active account mappings and balanced debit/credit totals are required".into()));}
+ let row=sqlx::query_as::<_,JournalBatch>("UPDATE journal_batches SET status='exported',exported_by=$2,exported_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,currency,status,total_debit,total_credit,line_count,created_at,exported_at").bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
+ tx.commit().await?;Ok(Json(row))
+}
+
+#[derive(Serialize,FromRow)]
+pub struct AuditEvent{pub id:Uuid,pub legal_entity_id:Uuid,pub actor_id:Uuid,pub action:String,pub object_type:String,pub object_id:Uuid,pub occurred_at:DateTime<Utc>,pub effective_date:Option<NaiveDate>,pub correlation_reference:Option<String>,pub before_snapshot:Value,pub after_snapshot:Value}
+#[derive(Deserialize)]
+pub struct AuditQuery{pub legal_entity_id:Uuid,pub object_type:Option<String>,pub from_date:Option<DateTime<Utc>>,pub to_date:Option<DateTime<Utc>>,pub limit:Option<i64>}
+pub async fn list_audit_events(State(s):State<AppState>,h:HeaderMap,Query(q):Query<AuditQuery>)->Result<Json<Vec<AuditEvent>>,ApiError>{
+ let actor=require_permission(&s,&h,Some("audit:read")).await?;let limit=q.limit.unwrap_or(100).clamp(1,500);
+ let rows=sqlx::query_as::<_,AuditEvent>("SELECT a.id,a.legal_entity_id,a.actor_id,a.action,a.object_type,a.object_id,a.occurred_at,a.effective_date,a.correlation_reference,a.before_snapshot,a.after_snapshot FROM audit_events a JOIN user_legal_entities ue ON ue.legal_entity_id=a.legal_entity_id WHERE ue.user_id=$1 AND a.legal_entity_id=$2 AND ($3::text IS NULL OR a.object_type=$3) AND ($4::timestamptz IS NULL OR a.occurred_at >= $4) AND ($5::timestamptz IS NULL OR a.occurred_at <= $5) ORDER BY a.occurred_at DESC LIMIT $6")
+ .bind(actor.id).bind(q.legal_entity_id).bind(q.object_type.as_deref()).bind(q.from_date).bind(q.to_date).bind(limit).fetch_all(&s.pool).await?;Ok(Json(rows))
+}
+
+#[cfg(test)]
+mod tests_placeholder { }
 #[cfg(test)]
 mod tests {
     use super::*;
