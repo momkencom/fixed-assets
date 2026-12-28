@@ -88,7 +88,7 @@ The first import iteration stages and validates asset master data only. Opening 
 
 ## Asset lifecycle (Issue #5)
 
-Lifecycle transactions are created as drafts and require the separate `lifecycle:approve` permission to post. Draft creation and posting both validate that the effective date belongs to an open accounting period for the asset's legal entity; posting locks the period and asset rows to prevent races.
+Lifecycle transactions are created as drafts and require the separate `lifecycle:approve` permission to post. The draft creator cannot approve their own event; a different authorized user must post it. Draft creation and posting both validate that the effective date belongs to an open accounting period for the asset's legal entity; posting locks the period and asset rows to prevent races.
 
 Supported event types:
 - `capitalization`: positive addition to book cost.
