@@ -233,7 +233,7 @@ pub async fn create_event(
         after =
             json!({"branch_id":current_branch,"location_id":current_location,"status":"retired"});
     } else if i.event_type == "reversal" {
-        let original = sqlx::query("SELECT asset_id,status,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE id=$1 AND legal_entity_id=$2 AND status='posted' FOR UPDATE")
+        let original = sqlx::query("SELECT asset_id,status,effective_date,created_at,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE id=$1 AND legal_entity_id=$2 AND status='posted' FOR UPDATE")
             .bind(i.reversal_of).bind(entity).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
         if original.get::<Uuid, _>("asset_id") != asset_id {
             return Err(ApiError::Validation(
@@ -249,12 +249,20 @@ pub async fn create_event(
         }
         let original_after: Value = original.get("after_snapshot");
         let original_before: Value = original.get("before_snapshot");
+        let original_date: NaiveDate = original.get("effective_date");
+        let original_created: DateTime<Utc> = original.get("created_at");
+        let later_event: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE asset_id=$1 AND status='posted' AND id<>$2 AND (effective_date>$3 OR (effective_date=$3 AND created_at>$4)))")
+            .bind(asset_id).bind(i.reversal_of).bind(original_date).bind(original_created).fetch_one(&mut *tx).await?;
+        if later_event {
+            return Err(ApiError::Validation("a later posted lifecycle event exists; reverse or correct it first".into()));
+        }
         if current_branch
             != original_after["branch_id"]
                 .as_str()
                 .and_then(|v| v.parse::<Uuid>().ok())
                 .unwrap_or(current_branch)
             || current_status != original_after["status"].as_str().unwrap_or(&current_status)
+            || current_location.map(|x| x.to_string()) != original_after["location_id"].as_str().map(str::to_owned)
         {
             return Err(ApiError::Validation(
                 "asset state no longer matches the event being reversed".into(),
