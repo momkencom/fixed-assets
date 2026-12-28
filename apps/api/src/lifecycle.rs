@@ -254,7 +254,9 @@ pub async fn create_event(
         let later_event: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE asset_id=$1 AND status='posted' AND id<>$2 AND (effective_date>$3 OR (effective_date=$3 AND created_at>$4)))")
             .bind(asset_id).bind(i.reversal_of).bind(original_date).bind(original_created).fetch_one(&mut *tx).await?;
         if later_event {
-            return Err(ApiError::Validation("a later posted lifecycle event exists; reverse or correct it first".into()));
+            return Err(ApiError::Validation(
+                "a later posted lifecycle event exists; reverse or correct it first".into(),
+            ));
         }
         if current_branch
             != original_after["branch_id"]
@@ -262,7 +264,8 @@ pub async fn create_event(
                 .and_then(|v| v.parse::<Uuid>().ok())
                 .unwrap_or(current_branch)
             || current_status != original_after["status"].as_str().unwrap_or(&current_status)
-            || current_location.map(|x| x.to_string()) != original_after["location_id"].as_str().map(str::to_owned)
+            || current_location.map(|x| x.to_string())
+                != original_after["location_id"].as_str().map(str::to_owned)
         {
             return Err(ApiError::Validation(
                 "asset state no longer matches the event being reversed".into(),
@@ -393,7 +396,9 @@ pub async fn post_event(
                     cost_delta = -(cost * ratio).round_dp(4);
                     accum_delta = -(accumulated * ratio).round_dp(4);
                     if ratio < Decimal::ONE && cost + cost_delta < residual {
-                        return Err(ApiError::Validation("partial disposal would reduce book cost below residual value".into()));
+                        return Err(ApiError::Validation(
+                            "partial disposal would reduce book cost below residual value".into(),
+                        ));
                     }
                     proceeds_amount = proceeds.unwrap_or(Decimal::ZERO);
                     let carrying_value = (cost - accumulated) * ratio;
@@ -718,67 +723,141 @@ mod database_tests {
             .unwrap();
         assert_eq!(restored, source);
         let adjustment = create_event(
-            State(state.clone()), headers.clone(), Path(asset),
+            State(state.clone()),
+            headers.clone(),
+            Path(asset),
             Json(LifecycleInput {
-                event_type: "cost_adjustment".into(), accounting_period_id: period,
+                event_type: "cost_adjustment".into(),
+                accounting_period_id: period,
                 effective_date: NaiveDate::from_ymd_opt(2025, 4, 1).unwrap(),
-                idempotency_key: "cost-adjustment-001".into(), reason: "Approved component upgrade".into(),
-                source_reference: Some("CAPEX-001".into()), amount: Some("250.00".into()), proceeds: None,
-                disposal_percent: None, destination_branch_id: None, destination_location_id: None, reversal_of: None,
+                idempotency_key: "cost-adjustment-001".into(),
+                reason: "Approved component upgrade".into(),
+                source_reference: Some("CAPEX-001".into()),
+                amount: Some("250.00".into()),
+                proceeds: None,
+                disposal_percent: None,
+                destination_branch_id: None,
+                destination_location_id: None,
+                reversal_of: None,
             }),
-        ).await.unwrap().0;
-        let _posted_adjustment = post_event(State(state.clone()), headers.clone(), Path(adjustment.id)).await.unwrap();
+        )
+        .await
+        .unwrap()
+        .0;
+        let _posted_adjustment =
+            post_event(State(state.clone()), headers.clone(), Path(adjustment.id))
+                .await
+                .unwrap();
         let adjusted_cost: Decimal = sqlx::query_scalar("SELECT cost_after FROM asset_lifecycle_book_entries WHERE event_id=$1 AND accounting_book_id=$2")
             .bind(adjustment.id).bind(book).fetch_one(&state.pool).await.unwrap();
         assert_eq!(adjusted_cost, Decimal::from(1450));
 
         let disposal = create_event(
-            State(state.clone()), headers.clone(), Path(asset),
+            State(state.clone()),
+            headers.clone(),
+            Path(asset),
             Json(LifecycleInput {
-                event_type: "disposal".into(), accounting_period_id: period,
+                event_type: "disposal".into(),
+                accounting_period_id: period,
                 effective_date: NaiveDate::from_ymd_opt(2025, 5, 1).unwrap(),
-                idempotency_key: "partial-disposal-001".into(), reason: "Dispose one quarter of the asset".into(),
-                source_reference: Some("DISP-001".into()), amount: None, proceeds: Some("200".into()),
-                disposal_percent: Some("25".into()), destination_branch_id: None, destination_location_id: None, reversal_of: None,
+                idempotency_key: "partial-disposal-001".into(),
+                reason: "Dispose one quarter of the asset".into(),
+                source_reference: Some("DISP-001".into()),
+                amount: None,
+                proceeds: Some("200".into()),
+                disposal_percent: Some("25".into()),
+                destination_branch_id: None,
+                destination_location_id: None,
+                reversal_of: None,
             }),
-        ).await.unwrap().0;
-        let _posted_disposal = post_event(State(state.clone()), headers.clone(), Path(disposal.id)).await.unwrap();
+        )
+        .await
+        .unwrap()
+        .0;
+        let _posted_disposal = post_event(State(state.clone()), headers.clone(), Path(disposal.id))
+            .await
+            .unwrap();
         let disposal_entry = sqlx::query("SELECT cost_after,cost_delta,proceeds FROM asset_lifecycle_book_entries WHERE event_id=$1 AND accounting_book_id=$2")
             .bind(disposal.id).bind(book).fetch_one(&state.pool).await.unwrap();
-        assert_eq!(disposal_entry.get::<Decimal,_>("cost_after"), Decimal::from_str("1087.5").unwrap());
-        assert_eq!(disposal_entry.get::<Decimal,_>("cost_delta"), Decimal::from_str("-362.5").unwrap());
-        assert_eq!(disposal_entry.get::<Decimal,_>("proceeds"), Decimal::from(200));
-        let active_status: String = sqlx::query_scalar("SELECT status FROM assets WHERE id=$1").bind(asset).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(
+            disposal_entry.get::<Decimal, _>("cost_after"),
+            Decimal::from_str("1087.5").unwrap()
+        );
+        assert_eq!(
+            disposal_entry.get::<Decimal, _>("cost_delta"),
+            Decimal::from_str("-362.5").unwrap()
+        );
+        assert_eq!(
+            disposal_entry.get::<Decimal, _>("proceeds"),
+            Decimal::from(200)
+        );
+        let active_status: String = sqlx::query_scalar("SELECT status FROM assets WHERE id=$1")
+            .bind(asset)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
         assert_eq!(active_status, "active");
 
         sqlx::query("UPDATE accounting_periods SET status='closed' WHERE id=$1")
-            .bind(period).execute(&state.pool).await.unwrap();
+            .bind(period)
+            .execute(&state.pool)
+            .await
+            .unwrap();
         let closed_period_event = create_event(
-            State(state.clone()), headers.clone(), Path(asset),
+            State(state.clone()),
+            headers.clone(),
+            Path(asset),
             Json(LifecycleInput {
-                event_type: "transfer".into(), accounting_period_id: period,
+                event_type: "transfer".into(),
+                accounting_period_id: period,
                 effective_date: NaiveDate::from_ymd_opt(2025, 6, 1).unwrap(),
-                idempotency_key: "closed-period-transfer".into(), reason: "Must not post in closed period".into(),
-                source_reference: None, amount: None, proceeds: None, disposal_percent: None,
-                destination_branch_id: Some(destination), destination_location_id: None, reversal_of: None,
+                idempotency_key: "closed-period-transfer".into(),
+                reason: "Must not post in closed period".into(),
+                source_reference: None,
+                amount: None,
+                proceeds: None,
+                disposal_percent: None,
+                destination_branch_id: Some(destination),
+                destination_location_id: None,
+                reversal_of: None,
             }),
-        ).await;
+        )
+        .await;
         assert!(closed_period_event.is_err());
 
         let next_period: Uuid = sqlx::query_scalar("INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2026','2026-01-01','2026-12-31') RETURNING id")
             .bind(entity).fetch_one(&state.pool).await.unwrap();
         let retirement = create_event(
-            State(state.clone()), headers.clone(), Path(asset),
+            State(state.clone()),
+            headers.clone(),
+            Path(asset),
             Json(LifecycleInput {
-                event_type: "retirement".into(), accounting_period_id: next_period,
+                event_type: "retirement".into(),
+                accounting_period_id: next_period,
                 effective_date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
-                idempotency_key: "retirement-001".into(), reason: "End of useful service".into(),
-                source_reference: Some("RET-001".into()), amount: None, proceeds: None, disposal_percent: None,
-                destination_branch_id: None, destination_location_id: None, reversal_of: None,
+                idempotency_key: "retirement-001".into(),
+                reason: "End of useful service".into(),
+                source_reference: Some("RET-001".into()),
+                amount: None,
+                proceeds: None,
+                disposal_percent: None,
+                destination_branch_id: None,
+                destination_location_id: None,
+                reversal_of: None,
             }),
-        ).await.unwrap().0;
-        let _posted_retirement = post_event(State(state.clone()), headers.clone(), Path(retirement.id)).await.unwrap();
-        let retired_status: String = sqlx::query_scalar("SELECT status FROM assets WHERE id=$1").bind(asset).fetch_one(&state.pool).await.unwrap();
+        )
+        .await
+        .unwrap()
+        .0;
+        let _posted_retirement =
+            post_event(State(state.clone()), headers.clone(), Path(retirement.id))
+                .await
+                .unwrap();
+        let retired_status: String = sqlx::query_scalar("SELECT status FROM assets WHERE id=$1")
+            .bind(asset)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
         assert_eq!(retired_status, "retired");
 
         let event_count: i64 =
