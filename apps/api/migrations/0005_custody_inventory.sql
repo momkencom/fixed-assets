@@ -1,0 +1,55 @@
+CREATE TABLE asset_custody_events (
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), legal_entity_id UUID NOT NULL, asset_id UUID NOT NULL,
+ custodian_user_id UUID REFERENCES users(id), effective_date DATE NOT NULL, reason TEXT NOT NULL,
+ evidence_reference VARCHAR(200), recorded_by UUID NOT NULL REFERENCES users(id), recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ FOREIGN KEY(asset_id,legal_entity_id) REFERENCES assets(id,legal_entity_id) ON DELETE RESTRICT
+);
+CREATE INDEX asset_custody_history_idx ON asset_custody_events(legal_entity_id,asset_id,effective_date DESC,recorded_at DESC);
+CREATE TABLE asset_identifiers (
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), legal_entity_id UUID NOT NULL, asset_id UUID NOT NULL,
+ identifier_type VARCHAR(12) NOT NULL CHECK(identifier_type IN ('qr','barcode')),
+ identifier_value VARCHAR(120) NOT NULL UNIQUE, is_active BOOLEAN NOT NULL DEFAULT TRUE,
+ created_by UUID NOT NULL REFERENCES users(id), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ FOREIGN KEY(asset_id,legal_entity_id) REFERENCES assets(id,legal_entity_id) ON DELETE RESTRICT
+);
+CREATE UNIQUE INDEX asset_identifiers_active_type_idx ON asset_identifiers(asset_id,identifier_type) WHERE is_active;
+CREATE TABLE inventory_campaigns (
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), legal_entity_id UUID NOT NULL REFERENCES legal_entities(id) ON DELETE RESTRICT,
+ code VARCHAR(40) NOT NULL, name VARCHAR(200) NOT NULL, branch_id UUID NOT NULL, location_id UUID, category_id UUID,
+ status VARCHAR(16) NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','active','completed')),
+ created_by UUID NOT NULL REFERENCES users(id), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), started_at TIMESTAMPTZ, completed_at TIMESTAMPTZ,
+ FOREIGN KEY(branch_id,legal_entity_id) REFERENCES branches(id,legal_entity_id),
+ FOREIGN KEY(location_id,branch_id) REFERENCES locations(id,branch_id),
+ FOREIGN KEY(category_id,legal_entity_id) REFERENCES asset_categories(id,legal_entity_id),
+ UNIQUE(legal_entity_id,code), UNIQUE(id,legal_entity_id)
+);
+CREATE TABLE inventory_scan_attempts (
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), campaign_id UUID NOT NULL REFERENCES inventory_campaigns(id) ON DELETE RESTRICT,
+ client_event_id VARCHAR(120) NOT NULL, raw_identifier VARCHAR(160) NOT NULL, asset_id UUID REFERENCES assets(id) ON DELETE RESTRICT,
+ scan_status VARCHAR(16) NOT NULL CHECK(scan_status IN ('captured','unknown','duplicate')),
+ observed_branch_id UUID REFERENCES branches(id), observed_location_id UUID REFERENCES locations(id),
+ observed_custodian_user_id UUID REFERENCES users(id), scanned_by UUID NOT NULL REFERENCES users(id),
+ scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), note TEXT NOT NULL DEFAULT '', UNIQUE(campaign_id,client_event_id)
+);
+CREATE UNIQUE INDEX inventory_one_valid_scan_per_asset_idx ON inventory_scan_attempts(campaign_id,asset_id) WHERE scan_status='captured' AND asset_id IS NOT NULL;
+CREATE TABLE inventory_discrepancies (
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), campaign_id UUID NOT NULL REFERENCES inventory_campaigns(id) ON DELETE RESTRICT,
+ asset_id UUID REFERENCES assets(id) ON DELETE RESTRICT,
+ discrepancy_type VARCHAR(24) NOT NULL CHECK(discrepancy_type IN ('missing','unexpected','moved','custody_mismatch')),
+ expected_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb, observed_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+ status VARCHAR(12) NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved')), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ UNIQUE(campaign_id,asset_id,discrepancy_type)
+);
+CREATE TABLE inventory_discrepancy_resolutions (
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), discrepancy_id UUID NOT NULL REFERENCES inventory_discrepancies(id) ON DELETE RESTRICT,
+ resolution VARCHAR(24) NOT NULL, reason TEXT NOT NULL, evidence_reference VARCHAR(200),
+ resolved_by UUID NOT NULL REFERENCES users(id), resolved_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+INSERT INTO permissions(name,description) VALUES
+ ('custody:read','View asset custody history'),('custody:write','Assign or change asset custody'),
+ ('inventory:read','View physical inventory campaigns and results'),('inventory:write','Create campaigns and capture scans'),
+ ('inventory:resolve','Resolve inventory discrepancies') ON CONFLICT(name) DO NOTHING;
+INSERT INTO role_permissions(role_id,permission_id)
+SELECT r.id,p.id FROM roles r CROSS JOIN permissions p
+WHERE (r.name IN ('administrator','asset_accountant','branch_officer') AND p.name IN ('custody:read','custody:write','inventory:read','inventory:write','inventory:resolve'))
+ OR (r.name='auditor' AND p.name IN ('custody:read','inventory:read')) ON CONFLICT DO NOTHING;
