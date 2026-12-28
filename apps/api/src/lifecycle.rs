@@ -66,7 +66,9 @@ fn decimal(value: Option<&str>, field: &str, default: Decimal) -> Result<Decimal
             let parsed = Decimal::from_str(v.trim())
                 .map_err(|_| ApiError::Validation(format!("{field} must be a decimal amount")))?;
             if parsed.scale() > 4 {
-                return Err(ApiError::Validation(format!("{field} supports at most four decimal places")));
+                return Err(ApiError::Validation(format!(
+                    "{field} supports at most four decimal places"
+                )));
             }
             Ok(parsed)
         }
@@ -159,12 +161,15 @@ pub async fn create_event(
         }
         _ => {}
     }
-    let has_transfer_target = i.destination_branch_id.is_some() || i.destination_location_id.is_some();
+    let has_transfer_target =
+        i.destination_branch_id.is_some() || i.destination_location_id.is_some();
     let has_disposal_fields = i.proceeds.is_some() || i.disposal_percent.is_some();
     let has_amount = i.amount.is_some();
     let has_reversal = i.reversal_of.is_some();
     let invalid_payload = match i.event_type.as_str() {
-        "capitalization" | "cost_adjustment" => has_transfer_target || has_disposal_fields || has_reversal,
+        "capitalization" | "cost_adjustment" => {
+            has_transfer_target || has_disposal_fields || has_reversal
+        }
         "transfer" => has_amount || has_disposal_fields || has_reversal,
         "retirement" => has_amount || has_disposal_fields || has_transfer_target || has_reversal,
         "disposal" => has_amount || has_transfer_target || has_reversal,
@@ -172,7 +177,9 @@ pub async fn create_event(
         _ => true,
     };
     if invalid_payload {
-        return Err(ApiError::Validation("lifecycle event contains fields that do not match its event type".into()));
+        return Err(ApiError::Validation(
+            "lifecycle event contains fields that do not match its event type".into(),
+        ));
     }
 
     let mut tx = s.pool.begin().await?;
@@ -386,7 +393,10 @@ pub async fn post_event(
     let later_posted_event: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE asset_id=$1 AND status='posted' AND id<>$2 AND (effective_date>$3 OR (effective_date=$3 AND created_at>$4)))")
         .bind(asset_id).bind(event_id).bind(effective_date).bind(created_at).fetch_one(&mut *tx).await?;
     if later_posted_event {
-        return Err(ApiError::Validation("a later lifecycle event is already posted; process events in effective-date order".into()));
+        return Err(ApiError::Validation(
+            "a later lifecycle event is already posted; process events in effective-date order"
+                .into(),
+        ));
     }
     if event_type == "reversal" {
         let original_id = reversal_of.ok_or(ApiError::Internal)?;
@@ -395,7 +405,9 @@ pub async fn post_event(
         let already_reversed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE reversal_of=$1 AND status='posted')")
             .bind(original_id).fetch_one(&mut *tx).await?;
         if already_reversed {
-            return Err(ApiError::Validation("the original lifecycle event already has a posted reversal".into()));
+            return Err(ApiError::Validation(
+                "the original lifecycle event already has a posted reversal".into(),
+            ));
         }
     }
 
@@ -599,9 +611,17 @@ mod database_tests {
         let approver: Uuid = sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES('lifecycle_approver_test','unused') RETURNING id")
             .fetch_one(&pool).await.unwrap();
         sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
-            .bind(approver).bind(role).execute(&pool).await.unwrap();
+            .bind(approver)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
-            .bind(approver).bind(entity).execute(&pool).await.unwrap();
+            .bind(approver)
+            .bind(entity)
+            .execute(&pool)
+            .await
+            .unwrap();
         let source: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'SRC','Source') RETURNING id")
             .bind(entity).fetch_one(&pool).await.unwrap();
         let destination: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'DST','Destination') RETURNING id")
@@ -641,17 +661,26 @@ mod database_tests {
             .unwrap();
         let approver_token = "lifecycle-approver-session";
         let approver_hash = Sha256::digest(approver_token.as_bytes())
-            .iter().map(|b| format!("{b:02x}")).collect::<String>();
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
-            .bind(approver).bind(approver_hash).bind(Utc::now() + chrono::Duration::hours(1))
-            .execute(&pool).await.unwrap();
+            .bind(approver)
+            .bind(approver_hash)
+            .bind(Utc::now() + chrono::Duration::hours(1))
+            .execute(&pool)
+            .await
+            .unwrap();
         let state = AppState {
             pool,
             cookie_secure: false,
             web_origin: "https://app.example".into(),
         };
         let mut approver_headers = HeaderMap::new();
-        approver_headers.insert(header::COOKIE, format!("momken_session={approver_token}").parse().unwrap());
+        approver_headers.insert(
+            header::COOKIE,
+            format!("momken_session={approver_token}").parse().unwrap(),
+        );
         approver_headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -729,21 +758,35 @@ mod database_tests {
         .0;
         assert_eq!(duplicate.id, draft.id);
         let conflicting_key = create_event(
-            State(state.clone()), headers.clone(), Path(asset),
+            State(state.clone()),
+            headers.clone(),
+            Path(asset),
             Json(LifecycleInput {
-                event_type: "cost_adjustment".into(), accounting_period_id: period,
+                event_type: "cost_adjustment".into(),
+                accounting_period_id: period,
                 effective_date: NaiveDate::from_ymd_opt(2025, 2, 1).unwrap(),
-                idempotency_key: "transfer-001".into(), reason: "Conflicting payload".into(),
-                source_reference: None, amount: Some("10".into()), proceeds: None,
-                disposal_percent: None, destination_branch_id: None, destination_location_id: None, reversal_of: None,
+                idempotency_key: "transfer-001".into(),
+                reason: "Conflicting payload".into(),
+                source_reference: None,
+                amount: Some("10".into()),
+                proceeds: None,
+                disposal_percent: None,
+                destination_branch_id: None,
+                destination_location_id: None,
+                reversal_of: None,
             }),
-        ).await;
+        )
+        .await;
         assert!(conflicting_key.is_err());
 
-        let posted = post_event(State(state.clone()), approver_headers.clone(), Path(draft.id))
-            .await
-            .unwrap()
-            .0;
+        let posted = post_event(
+            State(state.clone()),
+            approver_headers.clone(),
+            Path(draft.id),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(posted.status, "posted");
         let moved: Uuid = sqlx::query_scalar("SELECT branch_id FROM assets WHERE id=$1")
             .bind(asset)
