@@ -24,8 +24,9 @@ An independent enterprise fixed-asset management platform focused on controlled 
 
 1. Copy `.env.example` to `.env` and replace every example secret with a long random alphanumeric value.
 2. Start PostgreSQL: `docker compose up -d postgres`.
-3. Export the variables from `.env`, then set the local database URL:
-   `DATABASE_URL="postgres://fixed_assets:$POSTGRES_PASSWORD@localhost:5432/fixed_assets"`.
+3. Load the variables and set the local database URL in your shell:
+   `set -a && . ./.env && set +a`
+   `export DATABASE_URL="postgres://fixed_assets:$POSTGRES_PASSWORD@localhost:5432/fixed_assets"`.
 4. Run the API from `apps/api` using `cargo run`.
 5. Run the web app from `apps/web` using `VITE_API_URL=http://localhost:8080 npm run dev`.
 
