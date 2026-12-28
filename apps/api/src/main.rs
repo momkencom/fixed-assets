@@ -94,7 +94,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/inventory-discrepancies/{id}/resolve",
             post(inventory::resolve_discrepancy),
         )
-        .route("/api/gl/accounts", get(gl::list_accounts).post(gl::create_account))
+        .route(
+            "/api/gl/accounts",
+            get(gl::list_accounts).post(gl::create_account),
+        )
         .route("/api/gl/mappings", post(gl::create_mapping))
         .route("/api/gl/journals/preview", post(gl::preview_journal))
         .route("/api/gl/journals/{id}", get(gl::get_journal))
