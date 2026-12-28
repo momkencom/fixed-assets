@@ -190,11 +190,10 @@ mod database_tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let role_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM roles WHERE name='auditor'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='auditor'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
             .bind(user_id)
             .bind(role_id)
@@ -222,9 +221,11 @@ mod database_tests {
             format!("momken_session={token}").parse().unwrap(),
         );
 
-        assert!(require_permission(&state, &headers, Some("organization:read"))
-            .await
-            .is_ok());
+        assert!(
+            require_permission(&state, &headers, Some("organization:read"))
+                .await
+                .is_ok()
+        );
         assert!(matches!(
             require_permission(&state, &headers, Some("organization:write")).await,
             Err(ApiError::Forbidden)
