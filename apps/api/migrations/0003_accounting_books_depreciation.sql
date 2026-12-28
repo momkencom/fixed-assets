@@ -23,6 +23,7 @@ CREATE TABLE depreciation_policies (
  UNIQUE(accounting_book_id,version),
  UNIQUE(id,accounting_book_id)
 );
+ALTER TABLE assets ADD CONSTRAINT assets_id_entity_unique UNIQUE(id, legal_entity_id);
 CREATE TABLE asset_book_balances (
  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
  legal_entity_id UUID NOT NULL,
