@@ -36,8 +36,12 @@ pub async fn create_legal_entity(
     let code = input.code.trim().to_uppercase();
     let name = input.name.trim();
     let currency = input.functional_currency.trim().to_uppercase();
-    if code.is_empty() || code.len() > 20 || name.is_empty() || name.len() > 200
-        || currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_uppercase())
+    if code.is_empty()
+        || code.len() > 20
+        || name.is_empty()
+        || name.len() > 200
+        || currency.len() != 3
+        || !currency.chars().all(|c| c.is_ascii_uppercase())
     {
         return Err(ApiError::Validation(
             "valid code, name and three-letter currency are required".into(),
@@ -77,9 +81,16 @@ pub async fn list_legal_entities(
     .bind(actor.id)
     .fetch_all(&state.pool)
     .await?;
-    Ok(Json(rows.into_iter().map(|r| Entity {
-        id:r.0, code:r.1, name:r.2, functional_currency:r.3,
-    }).collect()))
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| Entity {
+                id: r.0,
+                code: r.1,
+                name: r.2,
+                functional_currency: r.3,
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -110,11 +121,15 @@ pub async fn create_branch(
     .bind(input.legal_entity_id)
     .fetch_one(&state.pool)
     .await?;
-    if !allowed { return Err(ApiError::Forbidden); }
+    if !allowed {
+        return Err(ApiError::Forbidden);
+    }
     let code = input.code.trim().to_uppercase();
     let name = input.name.trim();
     if code.is_empty() || name.is_empty() {
-        return Err(ApiError::Validation("branch code and name are required".into()));
+        return Err(ApiError::Validation(
+            "branch code and name are required".into(),
+        ));
     }
     let row = sqlx::query_as::<_, (Uuid, Uuid, String, String)>(
         "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,$2,$3) RETURNING id,legal_entity_id,code,name",
@@ -124,7 +139,12 @@ pub async fn create_branch(
     .bind(name)
     .fetch_one(&state.pool)
     .await?;
-    Ok(Json(Branch { id:row.0, legal_entity_id:row.1, code:row.2, name:row.3 }))
+    Ok(Json(Branch {
+        id: row.0,
+        legal_entity_id: row.1,
+        code: row.2,
+        name: row.3,
+    }))
 }
 
 pub async fn list_branches(
@@ -138,7 +158,16 @@ pub async fn list_branches(
     .bind(actor.id)
     .fetch_all(&state.pool)
     .await?;
-    Ok(Json(rows.into_iter().map(|r| Branch { id:r.0, legal_entity_id:r.1, code:r.2, name:r.3 }).collect()))
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| Branch {
+                id: r.0,
+                legal_entity_id: r.1,
+                code: r.2,
+                name: r.3,
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -172,9 +201,13 @@ pub async fn create_period(
     .bind(input.legal_entity_id)
     .fetch_one(&state.pool)
     .await?;
-    if !allowed { return Err(ApiError::Forbidden); }
+    if !allowed {
+        return Err(ApiError::Forbidden);
+    }
     if input.code.trim().is_empty() || input.starts_on > input.ends_on {
-        return Err(ApiError::Validation("period code is required and start date must not be after end date".into()));
+        return Err(ApiError::Validation(
+            "period code is required and start date must not be after end date".into(),
+        ));
     }
     let row = sqlx::query_as::<_, (Uuid, Uuid, String, NaiveDate, NaiveDate, String)>(
         "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,$2,$3,$4) RETURNING id,legal_entity_id,code,starts_on,ends_on,status",
@@ -185,7 +218,14 @@ pub async fn create_period(
     .bind(input.ends_on)
     .fetch_one(&state.pool)
     .await?;
-    Ok(Json(Period { id:row.0, legal_entity_id:row.1, code:row.2, starts_on:row.3, ends_on:row.4, status:row.5 }))
+    Ok(Json(Period {
+        id: row.0,
+        legal_entity_id: row.1,
+        code: row.2,
+        starts_on: row.3,
+        ends_on: row.4,
+        status: row.5,
+    }))
 }
 
 pub async fn close_period(
@@ -202,7 +242,9 @@ pub async fn close_period(
     .bind(actor.id)
     .execute(&state.pool)
     .await?;
-    if result.rows_affected() == 0 { return Err(ApiError::NotFound); }
+    if result.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
     Ok(Json(serde_json::json!({"id":id,"status":"closed"})))
 }
 
@@ -217,7 +259,16 @@ pub async fn list_periods(
     .bind(actor.id)
     .fetch_all(&state.pool)
     .await?;
-    Ok(Json(rows.into_iter().map(|r| Period {
-        id:r.0, legal_entity_id:r.1, code:r.2, starts_on:r.3, ends_on:r.4, status:r.5,
-    }).collect()))
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| Period {
+                id: r.0,
+                legal_entity_id: r.1,
+                code: r.2,
+                starts_on: r.3,
+                ends_on: r.4,
+                status: r.5,
+            })
+            .collect(),
+    ))
 }

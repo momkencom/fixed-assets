@@ -48,13 +48,12 @@ pub async fn create_user(
         .to_string();
 
     let mut tx = state.pool.begin().await?;
-    let user_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO users(username,password_hash) VALUES($1,$2) RETURNING id",
-    )
-    .bind(&username)
-    .bind(hash)
-    .fetch_one(&mut *tx)
-    .await?;
+    let user_id: Uuid =
+        sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES($1,$2) RETURNING id")
+            .bind(&username)
+            .bind(hash)
+            .fetch_one(&mut *tx)
+            .await?;
 
     let assigned = sqlx::query(
         "INSERT INTO user_roles(user_id,role_id) SELECT $1,id FROM roles WHERE name=$2",
