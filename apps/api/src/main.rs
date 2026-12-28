@@ -7,7 +7,8 @@ mod error;
 mod organization;
 mod users;
 use axum::{
-    extract::DefaultBodyLimit,\n    routing::{get, post},
+    extract::DefaultBodyLimit,
+    routing::{get, post},
     Router,
 };
 use config::Config;
@@ -54,7 +55,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/admin/accounting-periods/{id}/close",
             post(organization::close_period),
         )
-        .layer(DefaultBodyLimit::max(5 * 1024 * 1024))\n        .with_state(state)
+        .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
+        .with_state(state)
         .layer(
             CorsLayer::new()
                 .allow_origin(config.web_origin.parse::<http::HeaderValue>()?)
