@@ -1,6 +1,6 @@
 use crate::{auth::{ensure_origin,require_permission},db::AppState,error::ApiError};
 use axum::{extract::{Path,State},http::HeaderMap,Json};
-use chrono::{Datelike,Days,NaiveDate};
+use chrono::{Datelike,NaiveDate};
 use rust_decimal::Decimal;
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
@@ -37,7 +37,7 @@ pub async fn assign_asset(State(s):State<AppState>,h:HeaderMap,Path(book_id):Pat
 }
 
 #[derive(Clone,Debug,Serialize)] pub struct ScheduleLine { pub period_start:NaiveDate,pub depreciation:Decimal,pub accumulated:Decimal,pub net_book_value:Decimal }
-#[derive(FromRow)] struct CalcInput { pub id:Uuid,pub asset_id:Uuid,pub policy_id:Uuid,pub acquisition_cost:Decimal,pub residual_value:Decimal,pub useful_life_months:i32,pub in_service_date:NaiveDate,pub convention:String,pub rounding_scale:i16 }
+#[derive(FromRow)] struct CalcInput { pub asset_id:Uuid,pub policy_id:Uuid,pub acquisition_cost:Decimal,pub residual_value:Decimal,pub useful_life_months:i32,pub in_service_date:NaiveDate,pub convention:String,pub rounding_scale:i16 }
 fn month_start(d:NaiveDate)->NaiveDate{NaiveDate::from_ymd_opt(d.year(),d.month(),1).unwrap()}
 fn add_month(d:NaiveDate,n:u32)->NaiveDate{d.checked_add_months(chrono::Months::new(n)).unwrap()}
 fn schedule(c:&CalcInput)->Vec<ScheduleLine>{
@@ -62,7 +62,7 @@ pub async fn preview_run(State(s):State<AppState>,h:HeaderMap,Json(i):Json<Previ
  let mut tx=s.pool.begin().await?;
  let scope=sqlx::query_as::<_,(Uuid,String,NaiveDate,NaiveDate,String)>("SELECT b.legal_entity_id,b.currency,p.starts_on,p.ends_on,b.currency FROM accounting_books b JOIN accounting_periods p ON p.id=$2 AND p.legal_entity_id=b.legal_entity_id JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND ue.user_id=$3 AND b.is_active AND p.status='open'").bind(i.accounting_book_id).bind(i.accounting_period_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
  if let Some((id,status))=sqlx::query_as::<_,(Uuid,String)>("SELECT id,status FROM depreciation_runs WHERE legal_entity_id=$1 AND accounting_book_id=$2 AND accounting_period_id=$3 AND idempotency_key=$4").bind(scope.0).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {let out=load_preview(&mut tx,id,status,scope.1).await?;tx.commit().await?;return Ok(Json(out));}
- let inputs=sqlx::query_as::<_,CalcInput>("SELECT ab.id,ab.asset_id,ab.policy_id,ab.acquisition_cost,ab.residual_value,ab.useful_life_months,ab.in_service_date,dp.convention,dp.rounding_scale FROM asset_book_balances ab JOIN depreciation_policies dp ON dp.id=ab.policy_id WHERE ab.accounting_book_id=$1 AND dp.effective_from<=$2 ORDER BY ab.asset_id").bind(i.accounting_book_id).bind(scope.2).fetch_all(&mut *tx).await?;
+ let inputs=sqlx::query_as::<_,CalcInput>("SELECT ab.asset_id,ab.policy_id,ab.acquisition_cost,ab.residual_value,ab.useful_life_months,ab.in_service_date,dp.convention,dp.rounding_scale FROM asset_book_balances ab JOIN depreciation_policies dp ON dp.id=ab.policy_id WHERE ab.accounting_book_id=$1 AND dp.effective_from<=$2 ORDER BY ab.asset_id").bind(i.accounting_book_id).bind(scope.2).fetch_all(&mut *tx).await?;
  let mut lines=Vec::new();let mut total=Decimal::ZERO;
  for c in inputs {let rows=schedule(&c);let selected:Vec<_>=rows.into_iter().filter(|x|x.period_start>=month_start(scope.2)&&x.period_start<=month_start(scope.3)).collect();let amount:Decimal=selected.iter().map(|x|x.depreciation).sum();if amount>Decimal::ZERO{total+=amount;let snapshot=json!({"asset_id":c.asset_id,"policy_id":c.policy_id,"basis":(c.acquisition_cost-c.residual_value).to_string(),"convention":c.convention,"rounding_scale":c.rounding_scale,"schedule":selected.iter().map(|x|json!({"period_start":x.period_start,"depreciation":x.depreciation.to_string(),"accumulated":x.accumulated.to_string(),"net_book_value":x.net_book_value.to_string()})).collect::<Vec<_>>()});lines.push((c.asset_id,c.policy_id,amount,snapshot));}}
  let snapshot=json!({"period_start":scope.2,"period_end":scope.3,"book_id":i.accounting_book_id,"lines":lines.iter().map(|x|json!({"asset_id":x.0,"policy_id":x.1,"amount":x.2.to_string(),"calculation":x.3})).collect::<Vec<_>>()});
@@ -84,4 +84,14 @@ pub async fn post_run(State(s):State<AppState>,h:HeaderMap,Path(run_id):Path<Uui
  if run.2=="posted"{tx.commit().await?;return Ok(Json(json!({"run_id":run_id,"status":"posted","idempotent":true})));}if run.3!=i.idempotency_key{return Err(ApiError::Validation("idempotency key does not match preview".into()));}
  let open:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_periods WHERE id=$1 AND status='open')").bind(run.1).fetch_one(&mut *tx).await?;if !open{return Err(ApiError::Validation("accounting period is closed".into()));}
  sqlx::query("UPDATE depreciation_runs SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1 AND status='previewed'").bind(run_id).bind(u.id).execute(&mut *tx).await?;tx.commit().await?;Ok(Json(json!({"run_id":run_id,"status":"posted","idempotent":false})))
+}
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+ fn sample(convention:&str)->CalcInput { CalcInput{asset_id:Uuid::nil(),policy_id:Uuid::nil(),acquisition_cost:Decimal::from_str("1200").unwrap(),residual_value:Decimal::ZERO,useful_life_months:12,in_service_date:NaiveDate::from_ymd_opt(2025,1,1).unwrap(),convention:convention.into(),rounding_scale:2} }
+ #[test] fn straight_line_schedule_is_deterministic_and_fully_depreciates(){let s=schedule(&sample("full_month"));assert_eq!(s.len(),12);assert_eq!(s[0].depreciation,Decimal::from(100));assert_eq!(s.last().unwrap().accumulated,Decimal::from(1200));}
+ #[test] fn next_month_convention_starts_after_in_service_month(){let mut c=sample("next_month");c.in_service_date=NaiveDate::from_ymd_opt(2025,1,18).unwrap();assert_eq!(schedule(&c)[0].period_start,NaiveDate::from_ymd_opt(2025,2,1).unwrap());}
+ #[test] fn zero_depreciable_basis_produces_zero_schedule(){let mut c=sample("full_month");c.residual_value=c.acquisition_cost;let s=schedule(&c);assert!(s.iter().all(|x|x.depreciation==Decimal::ZERO));}
+ #[test] fn final_period_adjustment_absorbs_rounding_residue(){let mut c=sample("full_month");c.acquisition_cost=Decimal::from_str("1000").unwrap();c.residual_value=Decimal::from_str("100").unwrap();c.useful_life_months=7;let s=schedule(&c);let total:Decimal=s.iter().map(|x|x.depreciation).sum();assert_eq!(total,Decimal::from(900));}
 }
