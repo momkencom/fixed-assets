@@ -249,17 +249,17 @@ pub async fn capture_scan(
     let mut tx = s.pool.begin().await?;
     let c=sqlx::query("SELECT legal_entity_id,status FROM inventory_campaigns WHERE id=$1 AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=inventory_campaigns.legal_entity_id AND ue.user_id=$2) FOR UPDATE").bind(campaign).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     let entity: Uuid = c.get("legal_entity_id");
-    if c.get::<String, _>("status") != "active" {
-        return Err(ApiError::Validation(
-            "scans are accepted only by active campaigns".into(),
-        ));
-    }
     if let Some(existing)=sqlx::query_as::<_,ScanAttempt>("SELECT id,campaign_id,client_event_id,raw_identifier,asset_id,scan_status,observed_branch_id,observed_location_id,observed_custodian_user_id,scanned_at,note FROM inventory_scan_attempts WHERE campaign_id=$1 AND client_event_id=$2").bind(campaign).bind(client).fetch_optional(&mut *tx).await?{
   if existing.raw_identifier!=raw || existing.observed_branch_id!=i.observed_branch_id || existing.observed_location_id!=i.observed_location_id || existing.observed_custodian_user_id!=i.observed_custodian_user_id || existing.note!=i.note.as_deref().unwrap_or("") {
     return Err(ApiError::Validation("client_event_id was reused with a different scan payload".into()));
   }
   tx.commit().await?;return Ok(Json(existing));
  }
+    if c.get::<String, _>("status") != "active" {
+        return Err(ApiError::Validation(
+            "scans are accepted only by active campaigns".into(),
+        ));
+    }
     if let Some(b) = i.observed_branch_id {
         let ok: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM branches WHERE id=$1 AND legal_entity_id=$2)",
@@ -786,6 +786,10 @@ mod database_tests {
             .unwrap()
             .0;
         assert_eq!(completed.status, "completed");
+        let replay_after_completion = capture_scan(
+            State(state.clone()), headers.clone(), Path(campaign.id), Json(valid_input())
+        ).await.unwrap().0;
+        assert_eq!(replay_after_completion.id, valid.id);
         let discrepancies =
             list_discrepancies(State(state.clone()), headers.clone(), Path(campaign.id))
                 .await
