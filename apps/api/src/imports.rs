@@ -109,7 +109,7 @@ pub async fn confirm_assets(State(s):State<AppState>,h:HeaderMap,Path(id):Path<U
   let result=sqlx::query("INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,description,serial_number,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8::date,$9::date,$10::numeric,$11::numeric,$12,$13) ON CONFLICT DO NOTHING")
    .bind(entity).bind(p["category_id"].as_str().and_then(|v|v.parse::<Uuid>().ok()).ok_or(ApiError::Internal)?).bind(p["branch_id"].as_str().and_then(|v|v.parse::<Uuid>().ok()).ok_or(ApiError::Internal)?)
    .bind(p["asset_tag"].as_str().unwrap_or("")).bind(p["name"].as_str().unwrap_or("")).bind(p["description"].as_str().unwrap_or("")).bind(p["serial_number"].as_str().unwrap_or(""))
-   .bind(p["acquisition_date"].as_str().unwrap_or("")).bind(p["in_service_date"].as_str().unwrap_or("")).bind(p["acquisition_cost"].as_str().unwrap_or("")).bind(p["residual_value"].as_str().unwrap_or(""))
+   .bind(p["acquisition_date"].as_str().unwrap_or("")).bind(p["in_service_date"].as_str().unwrap_or("")).bind(Decimal::from_str(p["acquisition_cost"].as_str().unwrap_or("")).map_err(|_|ApiError::Internal)?).bind(Decimal::from_str(p["residual_value"].as_str().unwrap_or("")).map_err(|_|ApiError::Internal)?)
    .bind(p["useful_life_months"].as_str().and_then(|v|v.parse::<i32>().ok()).ok_or(ApiError::Internal)?).bind(actor.id).execute(&mut *tx).await?;
   if result.rows_affected()==1{created+=1;sqlx::query("UPDATE asset_import_rows SET status='created' WHERE id=$1").bind(row_id).execute(&mut *tx).await?;}else{skipped+=1;sqlx::query("UPDATE asset_import_rows SET status='skipped' WHERE id=$1").bind(row_id).execute(&mut *tx).await?;}
  }
