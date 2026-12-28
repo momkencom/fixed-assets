@@ -188,7 +188,7 @@ fn schedule(c: &CalcInput) -> Vec<ScheduleLine> {
             .in_service_date
             .checked_add_months(chrono::Months::new(c.useful_life_months as u32))
             .unwrap();
-        let retirement_end = c.retirement_date.and_then(NaiveDate::succ_opt);
+        let retirement_end = c.retirement_date.and_then(|date| date.succ_opt());
         let end = retirement_end.map_or(useful_life_end, |d| d.min(useful_life_end));
         let retired_before_end_of_life = retirement_end.is_some_and(|d| d < useful_life_end);
         let mut period = month_start(c.in_service_date);
