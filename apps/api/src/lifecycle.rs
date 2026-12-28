@@ -8,7 +8,7 @@ use axum::{
     http::HeaderMap,
     Json,
 };
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,6 +52,10 @@ pub struct LifecycleEvent {
     pub status: String,
     pub reason: String,
     pub source_reference: Option<String>,
+    pub created_by: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub posted_by: Option<Uuid>,
+    pub posted_at: Option<DateTime<Utc>>,
     pub before_snapshot: Value,
     pub after_snapshot: Value,
 }
@@ -73,6 +77,10 @@ fn event_view(row: sqlx::postgres::PgRow) -> LifecycleEvent {
         status: row.get("status"),
         reason: row.get("reason"),
         source_reference: row.get("source_reference"),
+        created_by: row.get("created_by"),
+        created_at: row.get("created_at"),
+        posted_by: row.get("posted_by"),
+        posted_at: row.get("posted_at"),
         before_snapshot: row.get("before_snapshot"),
         after_snapshot: row.get("after_snapshot"),
     }
@@ -170,7 +178,7 @@ pub async fn create_event(
             "effective date must belong to an open accounting period for this legal entity".into(),
         ));
     }
-    if let Some(existing) = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND idempotency_key=$2")
+    if let Some(existing) = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,created_by,created_at,posted_by,posted_at,before_snapshot,after_snapshot,amount,proceeds,disposal_percent,destination_branch_id,destination_location_id,reversal_of FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND idempotency_key=$2")
         .bind(entity).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {
         let existing_asset: Uuid = existing.get("asset_id");
         if existing_asset != asset_id {
@@ -265,7 +273,7 @@ pub async fn create_event(
         ));
     }
 
-    let row = sqlx::query("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,idempotency_key,reason,source_reference,amount,proceeds,disposal_percent,destination_branch_id,destination_location_id,reversal_of,before_snapshot,after_snapshot,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id,asset_id,event_type,effective_date,status,reason,source_reference,before_snapshot,after_snapshot")
+    let row = sqlx::query("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,idempotency_key,reason,source_reference,amount,proceeds,disposal_percent,destination_branch_id,destination_location_id,reversal_of,before_snapshot,after_snapshot,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id,asset_id,event_type,effective_date,status,reason,source_reference,created_by,created_at,posted_by,posted_at,before_snapshot,after_snapshot")
         .bind(entity).bind(asset_id).bind(&i.event_type).bind(i.accounting_period_id).bind(i.effective_date)
         .bind(i.idempotency_key.trim()).bind(i.reason.trim()).bind(i.source_reference.as_deref().map(str::trim).filter(|x|!x.is_empty()))
         .bind(if amount == Decimal::ZERO { None } else { Some(amount) })
@@ -283,10 +291,10 @@ pub async fn post_event(
     Path(event_id): Path<Uuid>,
 ) -> Result<Json<LifecycleEvent>, ApiError> {
     ensure_origin(&h, &s.web_origin)?;
-    let actor = require_permission(&s, &h, Some("lifecycle:write")).await?;
+    let actor = require_permission(&s, &h, Some("lifecycle:approve")).await?;
     let mut tx = s.pool.begin().await?;
     let event = sqlx::query(
-        "SELECT * FROM asset_lifecycle_events WHERE id=$1 AND created_by=$2 FOR UPDATE",
+        "SELECT e.* FROM asset_lifecycle_events e WHERE e.id=$1 AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.user_id=$2 AND ue.legal_entity_id=e.legal_entity_id) FOR UPDATE OF e",
     )
     .bind(event_id)
     .bind(actor.id)
@@ -376,7 +384,10 @@ pub async fn post_event(
                     let ratio = percent.unwrap_or(Decimal::from(100)) / Decimal::from(100);
                     cost_delta = -(cost * ratio).round_dp(4);
                     accum_delta = -(accumulated * ratio).round_dp(4);
-                    proceeds_amount = (proceeds.unwrap_or(Decimal::ZERO) * ratio).round_dp(4);
+                    if ratio < Decimal::ONE && cost + cost_delta < residual {
+                        return Err(ApiError::Validation("partial disposal would reduce book cost below residual value".into()));
+                    }
+                    proceeds_amount = proceeds.unwrap_or(Decimal::ZERO);
                     let carrying_value = (cost - accumulated) * ratio;
                     carrying_delta = proceeds_amount - carrying_value;
                 }
@@ -450,7 +461,7 @@ pub async fn post_event(
     }
     sqlx::query("UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1 AND status='draft'")
         .bind(event_id).bind(actor.id).execute(&mut *tx).await?;
-    let row = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE id=$1")
+    let row = sqlx::query("SELECT id,asset_id,event_type,effective_date,status,reason,source_reference,created_by,created_at,posted_by,posted_at,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE id=$1")
         .bind(event_id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(event_view(row)))
@@ -462,7 +473,7 @@ pub async fn list_asset_events(
     Path(asset_id): Path<Uuid>,
 ) -> Result<Json<Vec<LifecycleEvent>>, ApiError> {
     let actor = require_permission(&s, &h, Some("lifecycle:read")).await?;
-    let rows = sqlx::query("SELECT e.id,e.asset_id,e.event_type,e.effective_date,e.status,e.reason,e.source_reference,e.before_snapshot,e.after_snapshot FROM asset_lifecycle_events e JOIN user_legal_entities ue ON ue.legal_entity_id=e.legal_entity_id WHERE e.asset_id=$1 AND ue.user_id=$2 ORDER BY e.effective_date DESC,e.created_at DESC LIMIT 200")
+    let rows = sqlx::query("SELECT e.id,e.asset_id,e.event_type,e.effective_date,e.status,e.reason,e.source_reference,e.created_by,e.created_at,e.posted_by,e.posted_at,e.before_snapshot,e.after_snapshot FROM asset_lifecycle_events e JOIN user_legal_entities ue ON ue.legal_entity_id=e.legal_entity_id WHERE e.asset_id=$1 AND ue.user_id=$2 ORDER BY e.effective_date DESC,e.created_at DESC LIMIT 200")
         .bind(asset_id).bind(actor.id).fetch_all(&s.pool).await?;
     Ok(Json(rows.into_iter().map(event_view).collect()))
 }
