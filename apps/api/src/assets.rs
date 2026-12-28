@@ -66,7 +66,8 @@ pub async fn update_asset(State(s):State<AppState>,h:HeaderMap,Path(id):Path<Uui
  .bind(id).bind(i.legal_entity_id).bind(i.category_id).bind(i.branch_id).bind(i.location_id).bind(tag).bind(name).bind(i.description.as_deref().unwrap_or("")).bind(i.serial_number.as_deref().map(str::trim).filter(|x|!x.is_empty())).bind(i.acquisition_date).bind(i.in_service_date).bind(cost).bind(residual).bind(i.useful_life_months).bind(status).bind(u.id).fetch_optional(&s.pool).await.map_err(map_asset_write_error)?.ok_or(ApiError::NotFound)?;
  fetch_one(&s,updated).await.map(Json)
 }
-fn map_asset_write_error(error:sqlx::Error)->ApiError{match error{sqlx::Error::Database(db) if db.code().as_deref()==Some("23505")=>ApiError::Validation("asset tag or serial number already exists".into()),other=>ApiError::Database(other)}}\nasync fn fetch_one(s:&AppState,id:Uuid)->Result<Asset,ApiError>{Ok(sqlx::query_as::<_,Asset>(&format!("{SELECT_ASSET} WHERE a.id=$1")).bind(id).fetch_one(&s.pool).await?)}
+fn map_asset_write_error(error:sqlx::Error)->ApiError{match error{sqlx::Error::Database(db) if db.code().as_deref()==Some("23505")=>ApiError::Validation("asset tag or serial number already exists".into()),other=>ApiError::Database(other)}}
+async fn fetch_one(s:&AppState,id:Uuid)->Result<Asset,ApiError>{Ok(sqlx::query_as::<_,Asset>(&format!("{SELECT_ASSET} WHERE a.id=$1")).bind(id).fetch_one(&s.pool).await?)}
 #[derive(Deserialize)]
 pub struct ListQuery { pub legal_entity_id:Option<Uuid>, pub search:Option<String>, pub category_id:Option<Uuid>, pub branch_id:Option<Uuid>, pub status:Option<String>, pub page:Option<i64>, pub page_size:Option<i64> }
 #[derive(Serialize)]
