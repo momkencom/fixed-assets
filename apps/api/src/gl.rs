@@ -346,7 +346,7 @@ pub async fn preview_journal(
             row.get::<String, _>("currency"),
             row.get("effective_date"),
             row.get("event_type"),
-            row.get("reversal_of"),
+            row.get::<Option<Uuid>, _>("reversal_of"),
             row.get("status"),
         )
     };
