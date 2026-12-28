@@ -236,16 +236,6 @@ fn schedule(c: &CalcInput) -> Vec<ScheduleLine> {
     }
     out
 }
-trait MonthDays {
-    fn num_days_in_month(&self) -> u32;
-}
-impl MonthDays for NaiveDate {
-    fn num_days_in_month(&self) -> u32 {
-        add_month(month_start(*self), 1)
-            .signed_duration_since(month_start(*self))
-            .num_days() as u32
-    }
-}
 #[derive(Deserialize)]
 pub struct PreviewInput {
     pub accounting_book_id: Uuid,
@@ -303,7 +293,7 @@ pub async fn preview_run(
             let opening = rows
                 .iter()
                 .filter(|x| x.period_start < month_start(scope.2))
-                .last()
+                .next_back()
                 .map(|x| x.accumulated)
                 .unwrap_or(Decimal::ZERO);
             let closing = selected.last().map(|x| x.accumulated).unwrap_or(opening);
