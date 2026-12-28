@@ -80,3 +80,13 @@ pub async fn list_assets(State(s):State<AppState>,h:HeaderMap,Query(q):Query<Lis
  let items=sqlx::query_as::<_,Asset>(&format!("{SELECT_ASSET}{where_sql} ORDER BY a.created_at DESC,a.id DESC LIMIT $7 OFFSET $8")).bind(u.id).bind(q.legal_entity_id).bind(q.category_id).bind(q.branch_id).bind(q.status.as_deref()).bind(search.as_deref()).bind(size).bind(offset).fetch_all(&s.pool).await?;
  Ok(Json(AssetPage{items,page,page_size:size,total:count}))
 }
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+ fn sample()->AssetInput{AssetInput{legal_entity_id:Uuid::nil(),category_id:Uuid::nil(),branch_id:Uuid::nil(),location_id:None,asset_tag:" FA-001 ".into(),name:" Laptop ".into(),description:None,serial_number:None,acquisition_date:NaiveDate::from_ymd_opt(2025,1,1).unwrap(),in_service_date:NaiveDate::from_ymd_opt(2025,1,2).unwrap(),acquisition_cost:"1200.1250".into(),residual_value:"100.1250".into(),useful_life_months:48,status:None}}
+ #[test] fn validates_decimal_asset_values_without_float_rounding(){let(vtag,vname,cost,residual,status)=validate(&sample()).unwrap();assert_eq!(vtag,"FA-001");assert_eq!(vname,"Laptop");assert_eq!(cost,Decimal::from_str("1200.1250").unwrap());assert_eq!(residual,Decimal::from_str("100.1250").unwrap());assert_eq!(status,"active");}
+ #[test] fn rejects_residual_value_greater_than_cost(){let mut input=sample();input.residual_value="1200.13".into();assert!(validate(&input).is_err());}
+ #[test] fn rejects_in_service_date_before_acquisition(){let mut input=sample();input.in_service_date=NaiveDate::from_ymd_opt(2024,12,31).unwrap();assert!(validate(&input).is_err());}
+ #[test] fn rejects_non_positive_useful_life(){let mut input=sample();input.useful_life_months=0;assert!(validate(&input).is_err());}
+}
