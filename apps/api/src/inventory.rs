@@ -41,11 +41,14 @@ pub struct IdentifierInput{pub legal_entity_id:Uuid,pub identifier_type:String}
 #[derive(Serialize,FromRow)]
 pub struct AssetIdentifier{pub id:Uuid,pub asset_id:Uuid,pub identifier_type:String,pub identifier_value:String,pub is_active:bool,pub created_at:DateTime<Utc>}
 pub async fn create_identifier(State(s):State<AppState>,h:HeaderMap,Path(asset):Path<Uuid>,Json(i):Json<IdentifierInput>)->Result<Json<AssetIdentifier>,ApiError>{
- let actor=require_permission(&s,&h,Some("assets:write")).await?;
+ let actor=require_permission(&s,&h,Some("inventory:write")).await?;
  if !["qr","barcode"].contains(&i.identifier_type.as_str()){return Err(ApiError::Validation("identifier_type must be qr or barcode".into()));}
  let value=format!("MOMKEN-{}-{}",i.identifier_type.to_uppercase(),Uuid::new_v4().simple());
  let row=sqlx::query_as::<_,AssetIdentifier>("INSERT INTO asset_identifiers(legal_entity_id,asset_id,identifier_type,identifier_value,created_by) SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM assets a JOIN user_legal_entities ue ON ue.legal_entity_id=a.legal_entity_id WHERE a.id=$2 AND a.legal_entity_id=$1 AND ue.user_id=$5) RETURNING id,asset_id,identifier_type,identifier_value,is_active,created_at")
- .bind(i.legal_entity_id).bind(asset).bind(i.identifier_type).bind(value).bind(actor.id).fetch_optional(&s.pool).await?.ok_or(ApiError::NotFound)?;Ok(Json(row))
+ .bind(i.legal_entity_id).bind(asset).bind(i.identifier_type).bind(value).bind(actor.id).fetch_optional(&s.pool).await.map_err(|error| match error {
+  sqlx::Error::Database(db) if db.code().as_deref()==Some("23505") => ApiError::Validation("an active identifier of this type already exists for the asset".into()),
+  other => ApiError::Database(other),
+})?.ok_or(ApiError::NotFound)?;Ok(Json(row))
 }
 pub async fn list_identifiers(State(s):State<AppState>,h:HeaderMap,Path(asset):Path<Uuid>)->Result<Json<Vec<AssetIdentifier>>,ApiError>{
  let actor=require_permission(&s,&h,Some("assets:read")).await?;
