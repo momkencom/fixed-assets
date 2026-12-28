@@ -24,6 +24,10 @@ CREATE TABLE asset_lifecycle_events (
   posted_at TIMESTAMPTZ,
   UNIQUE (legal_entity_id, idempotency_key),
   UNIQUE (id, legal_entity_id),
+  CHECK (amount IS NULL OR amount <> 0),
+  CHECK (proceeds IS NULL OR proceeds >= 0),
+  CHECK (disposal_percent IS NULL OR (disposal_percent > 0 AND disposal_percent <= 100)),
+  CHECK ((event_type = 'reversal') = (reversal_of IS NOT NULL)),
   FOREIGN KEY (asset_id, legal_entity_id) REFERENCES assets(id, legal_entity_id) ON DELETE RESTRICT,
   FOREIGN KEY (accounting_period_id, legal_entity_id) REFERENCES accounting_periods(id, legal_entity_id),
   FOREIGN KEY (destination_branch_id, legal_entity_id) REFERENCES branches(id, legal_entity_id),
@@ -55,7 +59,7 @@ CREATE TABLE asset_lifecycle_book_entries (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   FOREIGN KEY (event_id, legal_entity_id) REFERENCES asset_lifecycle_events(id, legal_entity_id) ON DELETE RESTRICT,
   FOREIGN KEY (asset_id, legal_entity_id) REFERENCES assets(id, legal_entity_id) ON DELETE RESTRICT,
-  FOREIGN KEY (accounting_book_id) REFERENCES accounting_books(id) ON DELETE RESTRICT,
+  FOREIGN KEY (accounting_book_id, legal_entity_id) REFERENCES accounting_books(id, legal_entity_id) ON DELETE RESTRICT,
   UNIQUE(event_id, accounting_book_id)
 );
 CREATE INDEX asset_lifecycle_book_entries_asset_idx
