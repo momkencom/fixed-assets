@@ -118,7 +118,7 @@ ALTER TABLE depreciation_run_lines
 
 -- Posted runs and their calculation evidence are immutable.
 CREATE FUNCTION prevent_posted_depreciation_run_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $
+LANGUAGE plpgsql AS $fn$
 BEGIN
   IF OLD.status = 'posted' THEN
     RAISE EXCEPTION 'posted depreciation runs are immutable';
@@ -128,7 +128,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$;
+$fn$;
 CREATE TRIGGER depreciation_runs_immutable_after_post
 BEFORE UPDATE OR DELETE ON depreciation_runs
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_run_mutation();
