@@ -5,7 +5,7 @@ An independent enterprise fixed-asset management platform focused on controlled 
 ## Delivery status
 
 - [x] Product and architecture specifications.
-- [ ] Issue #2 foundation implementation in review: Rust API, PostgreSQL schema, Argon2id authentication, hashed sessions, RBAC, entity-scoped organization access and Arabic-first React shell.
+- [ ] Issue #2 foundation implementation in review: Rust API, PostgreSQL schema, Argon2id authentication, hashed sessions, RBAC, entity-scoped organization access and Arabic-first React administration shell.
 - [ ] Asset register and opening imports (#3).
 - [ ] Accounting books and depreciation engine (#4).
 - [ ] Asset lifecycle (#5).
@@ -22,9 +22,10 @@ An independent enterprise fixed-asset management platform focused on controlled 
 
 ## Local development
 
-1. Copy `.env.example` to `.env` and replace every example secret.
+1. Copy `.env.example` to `.env` and replace every example secret with a long random alphanumeric value.
 2. Start PostgreSQL: `docker compose up -d postgres`.
-3. Export `DATABASE_URL`, `API_PORT`, `WEB_ORIGIN`, `COOKIE_SECURE` and optional bootstrap variables from `.env`.
+3. Export the variables from `.env`, then set the local database URL:
+   `DATABASE_URL="postgres://fixed_assets:$POSTGRES_PASSWORD@localhost:5432/fixed_assets"`.
 4. Run the API from `apps/api` using `cargo run`.
 5. Run the web app from `apps/web` using `VITE_API_URL=http://localhost:8080 npm run dev`.
 
@@ -42,10 +43,10 @@ Or run the complete stack with `docker compose up --build`. The bootstrap admini
 - `GET|POST /api/admin/accounting-periods`
 - `POST /api/admin/accounting-periods/{id}/close`
 
-Administration endpoints require an active session and explicit permission. Default roles: `administrator`, `asset_accountant`, `branch_officer`, `auditor`. User access to entities is explicitly assigned and checked server-side.
+Administration endpoints require an active session and explicit permission. Default roles: `administrator`, `asset_accountant`, `branch_officer`, `auditor`. User access to entities is explicitly assigned and checked server-side. Mutating API calls require an `Origin` header matching `WEB_ORIGIN`.
 
 ## Security and readiness
 
-Passwords use Argon2id. Random session tokens are stored only as SHA-256 hashes. Cookies are HttpOnly and SameSite=Lax; enable `COOKIE_SECURE=true` behind HTTPS. Mutating endpoints require the configured `Origin` header. Configure CORS narrowly. Before production, add rate limiting, password reset/rotation, session revocation UI, backup/restore drills and an independent security review.
+Passwords use Argon2id. Random session tokens are stored only as SHA-256 hashes. Cookies are HttpOnly and SameSite=Lax; enable `COOKIE_SECURE=true` behind HTTPS. Configure CORS narrowly. Before production, add rate limiting, password reset/rotation, session revocation UI, backup/restore drills and an independent security review.
 
 This foundation is not a production-ready accounting system. No IFRS or local tax compliance is claimed.
