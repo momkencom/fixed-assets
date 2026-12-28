@@ -35,7 +35,10 @@ export default function App() {
   const [assetCategories, setAssetCategories] = useState<AssetCategory[]>([]);
   const [assetRows, setAssetRows] = useState<Asset[]>([]);
   const [assetSearch, setAssetSearch] = useState("");
-  const [assetPage, setAssetPage] = useState(1);\n  const [assetTotal, setAssetTotal] = useState(0);\n  const [assetBranchFilter, setAssetBranchFilter] = useState("");\n  const [assetStatusFilter, setAssetStatusFilter] = useState("");
+  const [assetPage, setAssetPage] = useState(1);
+  const [assetTotal, setAssetTotal] = useState(0);
+  const [assetBranchFilter, setAssetBranchFilter] = useState("");
+  const [assetStatusFilter, setAssetStatusFilter] = useState("");
   const [assetTag, setAssetTag] = useState("");
   const [assetName, setAssetName] = useState("");
   const [assetCategoryId, setAssetCategoryId] = useState("");
