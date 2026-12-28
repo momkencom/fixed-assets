@@ -1,3 +1,5 @@
+ALTER TABLE branches ADD CONSTRAINT branches_id_entity_unique UNIQUE(id, legal_entity_id);
+ALTER TABLE locations ADD CONSTRAINT locations_id_branch_unique UNIQUE(id, branch_id);
 CREATE TABLE asset_categories (
  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
  legal_entity_id UUID NOT NULL REFERENCES legal_entities(id) ON DELETE RESTRICT,
