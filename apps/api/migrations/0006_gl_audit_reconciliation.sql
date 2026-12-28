@@ -109,6 +109,11 @@ CREATE TABLE gl_balance_import_lines (
  CHECK((debit_balance=0) OR (credit_balance=0))
 );
 
+ALTER TABLE inventory_campaigns
+ ADD COLUMN started_by UUID REFERENCES users(id),
+ ADD COLUMN completed_by UUID REFERENCES users(id);
+ALTER TABLE gl_balance_imports
+ ADD CONSTRAINT gl_balance_imports_id_entity_period_unique UNIQUE(id,legal_entity_id,accounting_period_id);
 CREATE TABLE reconciliation_runs (
  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
  legal_entity_id UUID NOT NULL,
@@ -123,7 +128,7 @@ CREATE TABLE reconciliation_runs (
  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
  FOREIGN KEY(accounting_book_id,legal_entity_id) REFERENCES accounting_books(id,legal_entity_id),
  FOREIGN KEY(accounting_period_id,legal_entity_id) REFERENCES accounting_periods(id,legal_entity_id),
- FOREIGN KEY(gl_import_id,legal_entity_id) REFERENCES gl_balance_imports(id,legal_entity_id),
+ FOREIGN KEY(gl_import_id,legal_entity_id,accounting_period_id) REFERENCES gl_balance_imports(id,legal_entity_id,accounting_period_id),
  UNIQUE(id,legal_entity_id)
 );
 CREATE TABLE reconciliation_lines (
@@ -172,7 +177,7 @@ BEGIN
  IF TG_OP='UPDATE' THEN before_data:=to_jsonb(OLD); END IF;
  entity:=(row_data->>'legal_entity_id')::uuid;
  object:=(row_data->>'id')::uuid;
- actor_text:=COALESCE(row_data->>'posted_by',row_data->>'created_by',row_data->>'recorded_by',row_data->>'scanned_by',row_data->>'resolved_by',row_data->>'imported_by');
+ actor_text:=COALESCE(row_data->>'exported_by',row_data->>'completed_by',row_data->>'started_by',row_data->>'posted_by',row_data->>'recorded_by',row_data->>'scanned_by',row_data->>'resolved_by',row_data->>'imported_by',row_data->>'created_by');
  IF actor_text IS NULL THEN RAISE EXCEPTION 'audited asset operation must identify its actor'; END IF;
  action_name:=lower(TG_OP);
  IF TG_OP='UPDATE' AND before_data->>'status' IS DISTINCT FROM row_data->>'status' THEN action_name:='status_changed'; END IF;
@@ -236,3 +241,20 @@ INSERT INTO role_permissions(role_id,permission_id)
 SELECT r.id,p.id FROM roles r CROSS JOIN permissions p
 WHERE r.name='auditor' AND p.name IN ('gl:read','audit:read','reports:read')
 ON CONFLICT DO NOTHING;
+
+CREATE FUNCTION prevent_journal_batch_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'journal batches cannot be deleted'; END;
+$$;
+CREATE TRIGGER journal_batches_no_delete BEFORE DELETE ON journal_batches FOR EACH ROW EXECUTE FUNCTION prevent_journal_batch_delete();
+
+CREATE FUNCTION prevent_gl_import_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'imported GL balance evidence is immutable'; END;
+$$;
+CREATE TRIGGER gl_balance_import_lines_append_only BEFORE UPDATE OR DELETE ON gl_balance_import_lines FOR EACH ROW EXECUTE FUNCTION prevent_gl_import_mutation();
+CREATE TRIGGER gl_balance_imports_append_only BEFORE UPDATE OR DELETE ON gl_balance_imports FOR EACH ROW EXECUTE FUNCTION prevent_gl_import_mutation();
+
+CREATE FUNCTION prevent_reconciliation_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'reconciliation results are immutable'; END;
+$$;
+CREATE TRIGGER reconciliation_lines_append_only BEFORE UPDATE OR DELETE ON reconciliation_lines FOR EACH ROW EXECUTE FUNCTION prevent_reconciliation_mutation();
+CREATE TRIGGER reconciliation_runs_append_only BEFORE UPDATE OR DELETE ON reconciliation_runs FOR EACH ROW EXECUTE FUNCTION prevent_reconciliation_mutation();
