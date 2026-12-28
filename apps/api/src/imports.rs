@@ -124,5 +124,5 @@ mod tests{
  use super::*;
  #[test] fn parses_csv_headers_and_rows(){let bytes=b"asset_tag,name\nFA-1,Generator\n";let rows=parse_file("opening.csv",bytes).unwrap();assert_eq!(rows.len(),2);assert_eq!(rows[1][0],"FA-1");}
  #[test] fn rejects_unsupported_import_extension(){assert!(parse_file("opening.txt",b"a\nb").is_err());}
- #[test] fn rejects_invalid_csv_records(){let bytes=b"asset_tag,name\nFA-1\n";assert!(parse_file("opening.csv",bytes).is_err());}
+ #[test] fn retains_short_csv_rows_for_field_level_validation(){let bytes=b"asset_tag,name\nFA-1\n";let rows=parse_file("opening.csv",bytes).unwrap();assert_eq!(rows[1].len(),1);}
 }
