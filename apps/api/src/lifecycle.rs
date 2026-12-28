@@ -830,7 +830,7 @@ mod database_tests {
         .await
         .unwrap()
         .0;
-        let _posted_reversal = post_event(State(state.clone()), headers.clone(), Path(reversal.id))
+        let _posted_reversal = post_event(State(state.clone()), approver_headers.clone(), Path(reversal.id))
             .await
             .unwrap();
         let restored: Uuid = sqlx::query_scalar("SELECT branch_id FROM assets WHERE id=$1")
@@ -862,7 +862,7 @@ mod database_tests {
         .unwrap()
         .0;
         let _posted_adjustment =
-            post_event(State(state.clone()), headers.clone(), Path(adjustment.id))
+            post_event(State(state.clone()), approver_headers.clone(), Path(adjustment.id))
                 .await
                 .unwrap();
         let adjusted_cost: Decimal = sqlx::query_scalar("SELECT cost_after FROM asset_lifecycle_book_entries WHERE event_id=$1 AND accounting_book_id=$2")
@@ -891,7 +891,7 @@ mod database_tests {
         .await
         .unwrap()
         .0;
-        let _posted_disposal = post_event(State(state.clone()), headers.clone(), Path(disposal.id))
+        let _posted_disposal = post_event(State(state.clone()), approver_headers.clone(), Path(disposal.id))
             .await
             .unwrap();
         let disposal_entry = sqlx::query("SELECT cost_after,cost_delta,proceeds FROM asset_lifecycle_book_entries WHERE event_id=$1 AND accounting_book_id=$2")
@@ -972,9 +972,24 @@ mod database_tests {
         .unwrap()
         .0;
         let _posted_retirement =
-            post_event(State(state.clone()), headers.clone(), Path(retirement.id))
+            post_event(State(state.clone()), approver_headers.clone(), Path(retirement.id))
                 .await
                 .unwrap();
+        let retirement_replay = create_event(
+            State(state.clone()), headers.clone(), Path(asset),
+            Json(LifecycleInput {
+                event_type: "retirement".into(),
+                accounting_period_id: next_period,
+                effective_date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+                idempotency_key: "retirement-001".into(),
+                reason: "End of useful service".into(),
+                source_reference: Some("RET-001".into()),
+                amount: None, proceeds: None, disposal_percent: None,
+                destination_branch_id: None, destination_location_id: None, reversal_of: None,
+            }),
+        ).await.unwrap().0;
+        assert_eq!(retirement_replay.id, retirement.id);
+        assert_eq!(retirement_replay.status, "posted");
         let retired_status: String = sqlx::query_scalar("SELECT status FROM assets WHERE id=$1")
             .bind(asset)
             .fetch_one(&state.pool)
