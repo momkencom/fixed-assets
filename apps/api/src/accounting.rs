@@ -288,7 +288,7 @@ pub async fn preview_run(
         .await?;
     let scope=sqlx::query_as::<_,(Uuid,String,NaiveDate,NaiveDate)>("SELECT b.legal_entity_id,b.currency,p.starts_on,p.ends_on FROM accounting_books b JOIN accounting_periods p ON p.id=$2 AND p.legal_entity_id=b.legal_entity_id JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND ue.user_id=$3 AND b.is_active AND p.status='open'").bind(i.accounting_book_id).bind(i.accounting_period_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     if let Some((id,status))=sqlx::query_as::<_,(Uuid,String)>("SELECT id,status FROM depreciation_runs WHERE legal_entity_id=$1 AND accounting_book_id=$2 AND accounting_period_id=$3 AND idempotency_key=$4").bind(scope.0).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {let out=load_preview(&mut tx,id,status,scope.1).await?;tx.commit().await?;return Ok(Json(out));}
-    let inputs=sqlx::query_as::<_,CalcInput>("SELECT ab.asset_id,ab.policy_id,ab.acquisition_cost,ab.residual_value,ab.useful_life_months,ab.in_service_date,(SELECT MIN(e.effective_date) FROM asset_lifecycle_events e WHERE e.asset_id=ab.asset_id AND e.status='posted' AND (e.event_type='retirement' OR (e.event_type='disposal' AND e.disposal_percent=100))) AS retirement_date,dp.convention,dp.rounding_scale FROM asset_book_balances ab JOIN depreciation_policies dp ON dp.id=ab.policy_id JOIN assets a ON a.id=ab.asset_id WHERE ab.accounting_book_id=$1 AND dp.effective_from<=$2 AND (a.status <> 'retired' OR EXISTS(SELECT 1 FROM asset_lifecycle_events e WHERE e.asset_id=a.id AND e.status='posted' AND (e.event_type='retirement' OR (e.event_type='disposal' AND e.disposal_percent=100)))) ORDER BY ab.asset_id").bind(i.accounting_book_id).bind(scope.2).fetch_all(&mut *tx).await?;
+    let inputs=sqlx::query_as::<_,CalcInput>("SELECT ab.asset_id,ab.policy_id,ab.acquisition_cost,ab.residual_value,ab.useful_life_months,ab.in_service_date,(SELECT MIN(e.effective_date) FROM asset_lifecycle_events e WHERE e.asset_id=ab.asset_id AND e.status='posted' AND (e.event_type='retirement' OR (e.event_type='disposal' AND e.disposal_percent=100)) AND NOT EXISTS(SELECT 1 FROM asset_lifecycle_events reversal WHERE reversal.reversal_of=e.id AND reversal.status='posted')) AS retirement_date,dp.convention,dp.rounding_scale FROM asset_book_balances ab JOIN depreciation_policies dp ON dp.id=ab.policy_id JOIN assets a ON a.id=ab.asset_id WHERE ab.accounting_book_id=$1 AND dp.effective_from<=$2 AND (a.status <> 'retired' OR EXISTS(SELECT 1 FROM asset_lifecycle_events e WHERE e.asset_id=a.id AND e.status='posted' AND (e.event_type='retirement' OR (e.event_type='disposal' AND e.disposal_percent=100)) AND NOT EXISTS(SELECT 1 FROM asset_lifecycle_events reversal WHERE reversal.reversal_of=e.id AND reversal.status='posted'))) ORDER BY ab.asset_id").bind(i.accounting_book_id).bind(scope.2).fetch_all(&mut *tx).await?;
     let mut lines = Vec::new();
     let mut total = Decimal::ZERO;
     for c in inputs {
@@ -514,7 +514,7 @@ mod retirement_tests {
             "next_month",
             NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(),
         ));
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows.last().unwrap().period_start, NaiveDate::from_ymd_opt(2025, 5, 1).unwrap());
     }
 
