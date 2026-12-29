@@ -1185,10 +1185,12 @@ mod database_tests {
         .await
         .unwrap();
 
-        let event:Uuid=sqlx::query_scalar("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by,posted_by,posted_at) VALUES($1,$2,'capitalization',$3,'2025-02-01','posted','GL-CAP-1','Capitalization',100,'{}','{}',$4,$4,NOW()) RETURNING id")
+        let event:Uuid=sqlx::query_scalar("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by) VALUES($1,$2,'capitalization',$3,'2025-02-01','draft','GL-CAP-1','Capitalization',100,'{}','{}',$4) RETURNING id")
             .bind(entity).bind(asset).bind(period).bind(user).fetch_one(&state.pool).await.unwrap();
         sqlx::query("INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,1000,100,1100,0,0,0,0,0,'{}')")
             .bind(event).bind(entity).bind(asset).bind(book).execute(&state.pool).await.unwrap();
+        sqlx::query("UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1")
+            .bind(event).bind(user).execute(&state.pool).await.unwrap();
 
         let preview = preview_journal(
             State(state.clone()),
