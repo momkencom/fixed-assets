@@ -829,7 +829,7 @@ mod lifecycle_depreciation_integration_tests {
         .await
         .unwrap();
         let posted_run: Uuid = sqlx::query_scalar(
-            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,status,currency,total_depreciation,asset_count,snapshot,created_by,posted_by,posted_at) VALUES($1,$2,$3,'posted-opening','previewed','YER',200,1,'{}',$4) RETURNING id",
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,status,currency,total_depreciation,asset_count,snapshot,created_by,posted_by,posted_at) VALUES($1,$2,$3,'posted-opening','previewed','YER',200,1,'{}',$4,NULL,NULL) RETURNING id",
         )
         .bind(entity)
         .bind(book)
