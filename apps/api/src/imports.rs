@@ -548,12 +548,11 @@ mod import_workflow_tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let user: Uuid = sqlx::query_scalar(
-            "SELECT id FROM users WHERE username='import_workflow_actor'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let user: Uuid =
+            sqlx::query_scalar("SELECT id FROM users WHERE username='import_workflow_actor'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         sqlx::query("INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,serial_number,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'EXISTING-TAG','Existing','EXISTING-SERIAL','2025-01-01','2025-01-01',100,0,12,$4)")
             .bind(entity)
             .bind(category)
@@ -567,16 +566,14 @@ mod import_workflow_tests {
             "{HEADER}EXISTING-TAG,Duplicate tag,IT,HQ,2025-01-01,2025-01-02,100,0,12,NEW-SERIAL\nNEW-TAG,Duplicate serial,IT,HQ,2025-01-01,2025-01-02,100,0,12,EXISTING-SERIAL\n"
         );
         let form = multipart(&state, entity, &csv).await;
-        let preview = preview_assets(State(state), headers, form)
-            .await
-            .unwrap()
-            .0;
+        let preview = preview_assets(State(state), headers, form).await.unwrap().0;
 
         assert_eq!(preview.accepted_rows, 0);
         assert_eq!(preview.rejected_rows, 2);
-        assert!(preview.rows.iter().all(|row| row.errors.iter().any(|error| {
-            error == "asset_tag or serial_number already exists"
-        })));
+        assert!(preview.rows.iter().all(|row| row
+            .errors
+            .iter()
+            .any(|error| { error == "asset_tag or serial_number already exists" })));
     }
 
     #[sqlx::test(migrations = "./migrations")]
