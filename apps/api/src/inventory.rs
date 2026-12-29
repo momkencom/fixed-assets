@@ -725,7 +725,11 @@ mod database_tests {
         let moved_branch: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'REMOTE','Remote Office') RETURNING id")
             .bind(entity).fetch_one(&state.pool).await.unwrap();
         sqlx::query("UPDATE assets SET branch_id=$1 WHERE id=$2")
-            .bind(moved_branch).bind(asset).execute(&state.pool).await.unwrap();
+            .bind(moved_branch)
+            .bind(asset)
+            .execute(&state.pool)
+            .await
+            .unwrap();
 
         let unknown = capture_scan(
             State(state.clone()),
@@ -816,9 +820,14 @@ mod database_tests {
                 .unwrap()
                 .0;
         assert_eq!(discrepancies.len(), 2);
-        assert!(discrepancies.iter().any(|d| d.discrepancy_type == "missing"));
+        assert!(discrepancies
+            .iter()
+            .any(|d| d.discrepancy_type == "missing"));
         assert!(discrepancies.iter().any(|d| d.discrepancy_type == "moved"));
-        let missing = discrepancies.iter().find(|d| d.discrepancy_type == "missing").unwrap();
+        let missing = discrepancies
+            .iter()
+            .find(|d| d.discrepancy_type == "missing")
+            .unwrap();
         let resolved = resolve_discrepancy(
             State(state.clone()),
             headers.clone(),
@@ -837,6 +846,8 @@ mod database_tests {
             .await
             .unwrap()
             .0;
-        assert!(after.iter().any(|d| d.id == missing.id && d.status == "resolved"));
+        assert!(after
+            .iter()
+            .any(|d| d.id == missing.id && d.status == "resolved"));
     }
 }
