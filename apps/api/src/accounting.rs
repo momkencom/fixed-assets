@@ -829,7 +829,7 @@ mod lifecycle_depreciation_integration_tests {
         .await
         .unwrap();
         let posted_run: Uuid = sqlx::query_scalar(
-            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,status,currency,total_depreciation,asset_count,snapshot,created_by,posted_by,posted_at) VALUES($1,$2,$3,'posted-opening','posted','YER',200,1,'{}',$4,$4,NOW()) RETURNING id",
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,status,currency,total_depreciation,asset_count,snapshot,created_by,posted_by,posted_at) VALUES($1,$2,$3,'posted-opening','previewed','YER',200,1,'{}',$4) RETURNING id",
         )
         .bind(entity)
         .bind(book)
@@ -849,6 +849,12 @@ mod lifecycle_depreciation_integration_tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query("UPDATE depreciation_runs SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1")
+            .bind(posted_run)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         let event: Uuid = sqlx::query_scalar(
             "INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by,posted_by,posted_at) VALUES($1,$2,'capitalization',$3,'2025-03-16','posted','cap-mid-period','approved component upgrade',250,'{}','{}',$4,$4,NOW()) RETURNING id",
