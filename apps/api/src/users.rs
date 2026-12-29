@@ -96,10 +96,11 @@ pub async fn list_users(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<UserSummary>>, ApiError> {
-    require_permission(&state, &headers, Some("users:read")).await?;
+    let actor = require_permission(&state, &headers, Some("users:read")).await?;
     let rows = sqlx::query_as::<_, (Uuid, String, bool)>(
-        "SELECT id,username,is_active FROM users ORDER BY username LIMIT 500",
+        "SELECT u.id,u.username,u.is_active FROM users u WHERE EXISTS (SELECT 1 FROM user_legal_entities target JOIN user_legal_entities actor ON actor.legal_entity_id=target.legal_entity_id WHERE target.user_id=u.id AND actor.user_id=$1) ORDER BY u.username LIMIT 500",
     )
+    .bind(actor.id)
     .fetch_all(&state.pool)
     .await?;
     Ok(Json(
