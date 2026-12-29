@@ -1519,11 +1519,125 @@ mod reconciliation_tests {
         ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
 
         sqlx::query(
-            "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,fixed_asset_account_id,offset_account_id,effective_from,created_by)              VALUES($1,$2,'capitalization',$3,$4,'2025-01-01',$5)",
+            "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,fixed_asset_account_id,offset_account_id,effective_from,created_by)              VALUES($1,$2,'capitalization',$3,$4,'2024-12-31',$5)",
         ).bind(entity).bind(book).bind(fixed).bind(offset).bind(user).execute(&pool).await.unwrap();
         sqlx::query(
-            "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,accumulated_depreciation_account_id,depreciation_expense_account_id,effective_from,created_by)              VALUES($1,$2,'depreciation',$3,$4,'2025-01-01',$5)",
+            "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,accumulated_depreciation_account_id,depreciation_expense_account_id,effective_from,created_by)              VALUES($1,$2,'depreciation',$3,$4,'2024-12-31',$5)",
         ).bind(entity).bind(book).bind(accum).bind(expense).bind(user).execute(&pool).await.unwrap();
+
+
+        sqlx::query(
+            "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,fixed_asset_account_id,offset_account_id,effective_from,created_by) VALUES($1,$2,'cost_adjustment',$3,$4,'2024-12-31',$5)",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(fixed)
+        .bind(offset)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let branch: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let category: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'IT','IT Equipment',60) RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let asset: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'FA-OPEN-001','Migrated server','2020-01-01','2020-01-01',100,0,60,$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(category)
+        .bind(branch)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let policy: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_policies(accounting_book_id,version,method,convention,rounding_scale,effective_from,created_by) VALUES($1,1,'straight_line','full_month',2,'2020-01-01',$2) RETURNING id",
+        )
+        .bind(book)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO asset_book_balances(legal_entity_id,asset_id,accounting_book_id,policy_id,acquisition_cost,residual_value,useful_life_months,in_service_date) VALUES($1,$2,$3,$4,100,0,60,'2020-01-01')",
+        )
+        .bind(entity)
+        .bind(asset)
+        .bind(book)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let depreciation_run: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,status,currency,total_depreciation,asset_count,snapshot,created_by) VALUES($1,$2,$3,'DEPR-2025','previewed','YER',10,1,'{}',$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO depreciation_run_lines(run_id,accounting_book_id,legal_entity_id,asset_id,policy_id,period_start,period_end,opening_accumulated_depreciation,depreciation_amount,closing_accumulated_depreciation,calculation_snapshot) VALUES($1,$2,$3,$4,$5,'2025-01-01','2025-12-31',20,10,30,'{}')",
+        )
+        .bind(depreciation_run)
+        .bind(book)
+        .bind(entity)
+        .bind(asset)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE depreciation_runs SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1",
+        )
+        .bind(depreciation_run)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let lifecycle_event: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,source_reference,amount,before_snapshot,after_snapshot,created_by) VALUES($1,$2,'cost_adjustment',$3,'2025-06-30','draft','LIFE-2025-01','Approved capital improvement','CAPEX-2025-01',20,'{}','{}',$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(asset)
+        .bind(period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,100,20,120,20,0,20,0,0,'{}')",
+        )
+        .bind(lifecycle_event)
+        .bind(entity)
+        .bind(asset)
+        .bind(book)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1",
+        )
+        .bind(lifecycle_event)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let token = "opening-reconcile-session";
         let token_hash = Sha256::digest(token.as_bytes())
@@ -1570,7 +1684,7 @@ mod reconciliation_tests {
                     OpeningAccountLineInput {
                         account_id: accum,
                         debit_balance: "0".into(),
-                        credit_balance: "0".into(),
+                        credit_balance: "20".into(),
                     },
                     OpeningAccountLineInput {
                         account_id: expense,
@@ -1580,10 +1694,14 @@ mod reconciliation_tests {
                     OpeningAccountLineInput {
                         account_id: offset,
                         debit_balance: "0".into(),
-                        credit_balance: "100".into(),
+                        credit_balance: "80".into(),
                     },
                 ],
-                asset_opening_accumulated_depreciation: vec![],
+                asset_opening_accumulated_depreciation: vec![AssetOpeningAccumulatedInput {
+                    asset_id: asset,
+                    account_id: accum,
+                    accumulated_depreciation: "20".into(),
+                }],
             }),
         )
         .await
@@ -1610,17 +1728,17 @@ mod reconciliation_tests {
                 lines: vec![
                     ClosingBalanceLineInput {
                         account_id: fixed,
-                        debit_balance: "100".into(),
+                        debit_balance: "120".into(),
                         credit_balance: "0".into(),
                     },
                     ClosingBalanceLineInput {
                         account_id: accum,
                         debit_balance: "0".into(),
-                        credit_balance: "0".into(),
+                        credit_balance: "30".into(),
                     },
                     ClosingBalanceLineInput {
                         account_id: expense,
-                        debit_balance: "0".into(),
+                        debit_balance: "10".into(),
                         credit_balance: "0".into(),
                     },
                     ClosingBalanceLineInput {
@@ -1644,6 +1762,71 @@ mod reconciliation_tests {
         .await
         .unwrap()
         .0;
+
+        // Exported journal batches mirror the posted source events. Reconciliation
+        // must use the depreciation/lifecycle subledger sources exactly once.
+        let depreciation_batch: Uuid = sqlx::query_scalar(
+            "INSERT INTO journal_batches(legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,idempotency_key,currency,status,total_debit,total_credit,line_count,snapshot,created_by) VALUES($1,$2,$3,'depreciation_run',$4,'JRN-DEPR-2025','YER','previewed',10,10,2,'{}',$5) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(period)
+        .bind(depreciation_run)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO journal_lines(journal_batch_id,legal_entity_id,line_number,account_id,asset_id,debit,credit,currency,description) VALUES($1,$2,1,$3,$4,10,0,'YER','Depreciation expense'),($1,$2,2,$5,$4,0,10,'YER','Accumulated depreciation')",
+        )
+        .bind(depreciation_batch)
+        .bind(entity)
+        .bind(expense)
+        .bind(asset)
+        .bind(accum)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE journal_batches SET status='exported',exported_by=$2,exported_at=NOW() WHERE id=$1",
+        )
+        .bind(depreciation_batch)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let lifecycle_batch: Uuid = sqlx::query_scalar(
+            "INSERT INTO journal_batches(legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,idempotency_key,currency,status,total_debit,total_credit,line_count,snapshot,created_by) VALUES($1,$2,$3,'lifecycle_event',$4,'JRN-LIFE-2025','YER','previewed',20,20,2,'{}',$5) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(period)
+        .bind(lifecycle_event)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO journal_lines(journal_batch_id,legal_entity_id,line_number,account_id,asset_id,debit,credit,currency,description) VALUES($1,$2,1,$3,$4,20,0,'YER','Capital improvement'),($1,$2,2,$5,$4,0,20,'YER','Capitalization offset')",
+        )
+        .bind(lifecycle_batch)
+        .bind(entity)
+        .bind(fixed)
+        .bind(asset)
+        .bind(offset)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE journal_batches SET status='exported',exported_by=$2,exported_at=NOW() WHERE id=$1",
+        )
+        .bind(lifecycle_batch)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
         let request = OpeningAwareReconciliationInput {
             accounting_book_id: book,
             accounting_period_id: period,
