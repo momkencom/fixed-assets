@@ -146,3 +146,17 @@ CREATE TRIGGER asset_opening_accum_immutable
 CREATE TRIGGER audit_opening_balance_imports
   AFTER INSERT OR UPDATE ON opening_balance_imports
   FOR EACH ROW EXECUTE FUNCTION capture_asset_audit_event();
+
+
+-- Dedicated approval permission; administrators and Financial Controllers receive it
+-- by default. Delegated approver roles can be granted this permission through RBAC.
+INSERT INTO permissions(name)
+VALUES ('gl:opening_balance:approve')
+ON CONFLICT (name) DO NOTHING;
+
+INSERT INTO role_permissions(role_id, permission_id)
+SELECT r.id, p.id
+FROM roles r
+JOIN permissions p ON p.name = 'gl:opening_balance:approve'
+WHERE r.name IN ('admin', 'financial_controller')
+ON CONFLICT DO NOTHING;
