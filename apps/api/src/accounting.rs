@@ -558,6 +558,116 @@ mod tests {
 }
 
 #[cfg(test)]
+mod prospective_lifecycle_tests {
+    use super::*;
+
+    fn sample() -> CalcInput {
+        CalcInput {
+            asset_id: Uuid::nil(),
+            policy_id: Uuid::nil(),
+            acquisition_cost: Decimal::from(1200),
+            residual_value: Decimal::ZERO,
+            useful_life_months: 12,
+            in_service_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            retirement_date: None,
+            convention: "full_month".into(),
+            rounding_scale: 2,
+            posted_accumulated: Decimal::ZERO,
+            last_posted_end: None,
+        }
+    }
+
+    fn date(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2025, 3, day).unwrap()
+    }
+
+    fn adjustment(day: u32, cost: i64, accumulated: i64) -> LifecycleAdjustment {
+        LifecycleAdjustment {
+            effective_date: date(day),
+            cost_delta: Decimal::from(cost),
+            accumulated_depreciation_delta: Decimal::from(accumulated),
+        }
+    }
+
+    #[test]
+    fn mid_period_capitalization_increases_only_prospective_depreciation() {
+        let rows = prospective_schedule(
+            &sample(),
+            date(1),
+            date(31),
+            Decimal::from(1200),
+            Decimal::from(200),
+            &[adjustment(16, 250, 0)],
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].depreciation > Decimal::from(100));
+        assert!(rows[0].depreciation < Decimal::from(120));
+        assert_eq!(rows[0].accumulated, Decimal::from(200) + rows[0].depreciation);
+    }
+
+    #[test]
+    fn partial_disposal_reduces_future_depreciation_and_accumulated_depreciation() {
+        let rows = prospective_schedule(
+            &sample(),
+            date(1),
+            date(31),
+            Decimal::from(1200),
+            Decimal::from(200),
+            &[adjustment(16, -300, -50)],
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].depreciation < Decimal::from(100));
+        assert!(rows[0].depreciation > Decimal::from(70));
+        assert!(rows[0].accumulated < Decimal::from(250));
+    }
+
+    #[test]
+    fn reversal_before_period_start_nets_the_original_lifecycle_entry() {
+        let rows = prospective_schedule(
+            &sample(),
+            NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 31).unwrap(),
+            Decimal::from(1200),
+            Decimal::from(200),
+            &[],
+        );
+        assert_eq!(rows[0].depreciation, Decimal::from(100));
+        assert_eq!(rows[0].accumulated, Decimal::from(300));
+    }
+
+    #[test]
+    fn posted_accumulated_depreciation_is_used_as_the_opening_balance() {
+        let rows = prospective_schedule(
+            &sample(),
+            NaiveDate::from_ymd_opt(2025, 4, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 4, 30).unwrap(),
+            Decimal::from(1200),
+            Decimal::from(300),
+            &[],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].depreciation, Decimal::from(100));
+        assert_eq!(rows[0].accumulated, Decimal::from(400));
+    }
+
+    #[test]
+    fn full_retirement_stops_depreciation_from_its_effective_date() {
+        let rows = prospective_schedule(
+            &sample(),
+            date(1),
+            date(31),
+            Decimal::from(1200),
+            Decimal::from(200),
+            &[adjustment(16, -1200, -200)],
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].depreciation > Decimal::ZERO);
+        assert!(rows[0].depreciation < Decimal::from(100));
+        assert_eq!(rows[0].net_book_value, Decimal::ZERO);
+    }
+}
+
+#[cfg(test)]
 mod daily_tests {
     use super::*;
     #[test]
