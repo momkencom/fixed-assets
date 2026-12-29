@@ -1306,8 +1306,14 @@ mod database_tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(accepted_reversal.batch.total_debit, pending_original.batch.total_credit);
-        assert_eq!(accepted_reversal.batch.total_credit, pending_original.batch.total_debit);
+        assert_eq!(
+            accepted_reversal.batch.total_debit,
+            pending_original.batch.total_credit
+        );
+        assert_eq!(
+            accepted_reversal.batch.total_credit,
+            pending_original.batch.total_debit
+        );
 
         let replay = preview_journal(
             State(state.clone()),
