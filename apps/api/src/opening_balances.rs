@@ -963,9 +963,10 @@ pub async fn reconcile_opening_aware(
         "excluded_unmapped_accounts": excluded,
         "opening_balance_import_ids": baseline_imports
     });
-    let run_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO opening_aware_reconciliation_runs(legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,baseline_effective_date,matched_count,unmatched_count,excluded_count,total_difference,result,created_by)          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id",
+    sqlx::query(
+        "INSERT INTO opening_aware_reconciliation_runs(id,legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,baseline_effective_date,matched_count,unmatched_count,excluded_count,total_difference,result,created_by)          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
     )
+    .bind(run_id)
     .bind(entity)
     .bind(input.accounting_book_id)
     .bind(input.accounting_period_id)
