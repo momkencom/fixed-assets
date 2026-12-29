@@ -579,6 +579,392 @@ pub async fn import_closing_trial_balance(
     }))
 }
 
+
+#[derive(Debug, Deserialize)]
+pub struct OpeningAwareReconciliationInput {
+    pub accounting_book_id: Uuid,
+    pub accounting_period_id: Uuid,
+    pub gl_import_id: Uuid,
+}
+
+#[derive(Debug)]
+struct OpeningMovement {
+    account_id: Uuid,
+    debit: Decimal,
+    credit: Decimal,
+    source_type: String,
+    source_id: Uuid,
+    movement_date: NaiveDate,
+}
+
+fn add_opening_movement(
+    balances: &mut std::collections::HashMap<Uuid, (Decimal, Vec<serde_json::Value>)>,
+    opening_dates: &std::collections::HashMap<Uuid, NaiveDate>,
+    movement: OpeningMovement,
+    totals: &mut (Decimal, Decimal),
+) -> Result<(), ApiError> {
+    if movement.debit < Decimal::ZERO || movement.credit < Decimal::ZERO
+        || (movement.debit > Decimal::ZERO && movement.credit > Decimal::ZERO)
+    {
+        return Err(ApiError::Validation("derived subledger movement has invalid debit/credit sides".into()));
+    }
+    let cutoff = opening_dates.get(&movement.account_id).ok_or_else(|| {
+        ApiError::Validation(format!("missing approved opening baseline for mapped GL account {}", movement.account_id))
+    })?;
+    if movement.movement_date <= *cutoff {
+        return Ok(());
+    }
+    totals.0 += movement.debit;
+    totals.1 += movement.credit;
+    let entry = balances.get_mut(&movement.account_id).ok_or_else(|| {
+        ApiError::Validation(format!("movement account {} is outside the approved mapping scope", movement.account_id))
+    })?;
+    entry.0 += movement.debit - movement.credit;
+    entry.1.push(json!({
+        "source_type": movement.source_type,
+        "source_id": movement.source_id,
+        "effective_date": movement.movement_date
+    }));
+    Ok(())
+}
+
+/// Reconciles a closing trial balance against approved opening balances plus source
+/// subledger movements. Exported journal lines are not added as an independent stream.
+pub async fn reconcile_opening_aware(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<OpeningAwareReconciliationInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_origin(&headers, &state.web_origin)?;
+    let actor = require_permission(&state, &headers, Some("reconciliation:write")).await?;
+    let mut tx = state.pool.begin().await?;
+    let scope = sqlx::query(
+        "SELECT b.legal_entity_id,b.currency,p.starts_on,p.ends_on,gi.accounting_period_id AS import_period,          gi.accounting_book_id AS import_book,gi.closing_date,gi.currency AS import_currency,gi.balance_basis          FROM accounting_books b JOIN accounting_periods p ON p.id=$2 AND p.legal_entity_id=b.legal_entity_id          JOIN gl_balance_imports gi ON gi.id=$3 AND gi.legal_entity_id=b.legal_entity_id          WHERE b.id=$1 AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=b.legal_entity_id AND ue.user_id=$4)",
+    )
+    .bind(input.accounting_book_id)
+    .bind(input.accounting_period_id)
+    .bind(input.gl_import_id)
+    .bind(actor.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let entity: Uuid = scope.get("legal_entity_id");
+    let currency: String = scope.get("currency");
+    let period_start: NaiveDate = scope.get("starts_on");
+    let period_end: NaiveDate = scope.get("ends_on");
+    if scope.get::<Option<Uuid>, _>("import_book") != Some(input.accounting_book_id)
+        || scope.get::<Uuid, _>("import_period") != input.accounting_period_id
+        || scope.get::<Option<NaiveDate>, _>("closing_date") != Some(period_end)
+        || scope.get::<Option<String>, _>("import_currency").as_deref() != Some(currency.as_str())
+        || scope.get::<String, _>("balance_basis") != "period_end_closing_trial_balance"
+    {
+        return Err(ApiError::Validation("reconciliation requires an explicitly book-scoped closing trial balance dated at the accounting period end in the book currency".into()));
+    }
+    let existing = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT result FROM opening_aware_reconciliation_runs WHERE accounting_book_id=$1 AND accounting_period_id=$2 AND gl_import_id=$3",
+    )
+    .bind(input.accounting_book_id)
+    .bind(input.accounting_period_id)
+    .bind(input.gl_import_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(result) = existing {
+        tx.commit().await?;
+        return Ok(Json(result));
+    }
+
+    // Resolve the latest active mapping for each event role at the selected closing date.
+    let mappings = sqlx::query(
+        "SELECT DISTINCT ON(event_type) event_type,fixed_asset_account_id,accumulated_depreciation_account_id,          depreciation_expense_account_id,offset_account_id,proceeds_account_id,gain_account_id,loss_account_id          FROM asset_gl_mappings WHERE accounting_book_id=$1 AND legal_entity_id=$2 AND is_active AND effective_from<=$3          ORDER BY event_type,effective_from DESC",
+    )
+    .bind(input.accounting_book_id)
+    .bind(entity)
+    .bind(period_end)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut mapped_accounts = std::collections::HashSet::new();
+    for mapping in &mappings {
+        for field in [
+            "fixed_asset_account_id", "accumulated_depreciation_account_id",
+            "depreciation_expense_account_id", "offset_account_id",
+            "proceeds_account_id", "gain_account_id", "loss_account_id",
+        ] {
+            if let Some(account) = mapping.get::<Option<Uuid>, _>(field) {
+                mapped_accounts.insert(account);
+            }
+        }
+    }
+    if mapped_accounts.is_empty() {
+        return Err(ApiError::Validation("no active effective-dated asset GL mappings exist for this book and closing date".into()));
+    }
+
+    // Select the latest approved opening baseline for each mapped account before the
+    // first day of the selected period. A zero balance must be explicitly supplied.
+    let opening_rows = sqlx::query(
+        "SELECT DISTINCT ON(oba.account_id) oba.account_id,oba.debit_balance-oba.credit_balance AS net_balance,          obi.id AS opening_import_id,obi.effective_date          FROM opening_balance_accounts oba JOIN opening_balance_imports obi ON obi.id=oba.import_id          WHERE obi.legal_entity_id=$1 AND obi.accounting_book_id=$2 AND obi.currency=$3          AND obi.status='approved' AND obi.effective_date<$4          ORDER BY oba.account_id,obi.effective_date DESC,obi.created_at DESC",
+    )
+    .bind(entity)
+    .bind(input.accounting_book_id)
+    .bind(&currency)
+    .bind(period_start)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut balances: std::collections::HashMap<Uuid, (Decimal, Vec<serde_json::Value>)> = std::collections::HashMap::new();
+    let mut opening_dates: std::collections::HashMap<Uuid, NaiveDate> = std::collections::HashMap::new();
+    let mut baseline_imports = std::collections::HashSet::new();
+    let mut baseline_date: Option<NaiveDate> = None;
+    for row in opening_rows {
+        let account: Uuid = row.get("account_id");
+        if !mapped_accounts.contains(&account) {
+            continue;
+        }
+        let date: NaiveDate = row.get("effective_date");
+        if baseline_date.is_some_and(|existing| existing != date) {
+            return Err(ApiError::Validation("all mapped GL accounts must use the same approved opening cut-off date for v1 reconciliation".into()));
+        }
+        baseline_date = Some(date);
+        opening_dates.insert(account, date);
+        let opening_import: Uuid = row.get("opening_import_id");
+        baseline_imports.insert(opening_import);
+        balances.insert(account, (
+            row.get("net_balance"),
+            vec![json!({"source_type":"opening_balance","source_id":opening_import,"effective_date":date})]
+        ));
+    }
+    for account in &mapped_accounts {
+        if !opening_dates.contains_key(account) {
+            return Err(ApiError::Validation(format!("mapped GL account {account} has no approved opening baseline; load an explicit zero balance when appropriate")));
+        }
+    }
+    let cutoff = baseline_date.ok_or_else(|| ApiError::Validation("no approved opening baseline exists for the mapped reconciliation scope".into()))?;
+
+    let mut movement_totals = (Decimal::ZERO, Decimal::ZERO);
+    let depreciation_rows = sqlx::query(
+        "SELECT r.id AS source_id,p.ends_on AS movement_date,l.depreciation_amount,          m.depreciation_expense_account_id,m.accumulated_depreciation_account_id          FROM depreciation_runs r JOIN accounting_periods p ON p.id=r.accounting_period_id          JOIN depreciation_run_lines l ON l.run_id=r.id          JOIN LATERAL (SELECT m1.* FROM asset_gl_mappings m1 WHERE m1.accounting_book_id=r.accounting_book_id            AND m1.event_type='depreciation' AND m1.is_active AND m1.effective_from<=p.ends_on            ORDER BY m1.effective_from DESC LIMIT 1) m ON TRUE          WHERE r.accounting_book_id=$1 AND r.legal_entity_id=$2 AND r.status='posted'            AND p.ends_on>=$3 AND p.ends_on<=$4",
+    )
+    .bind(input.accounting_book_id)
+    .bind(entity)
+    .bind(period_start)
+    .bind(period_end)
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in depreciation_rows {
+        let source_id: Uuid = row.get("source_id");
+        let date: NaiveDate = row.get("movement_date");
+        let amount: Decimal = row.get("depreciation_amount");
+        let expense: Uuid = row.get::<Option<Uuid>, _>("depreciation_expense_account_id")
+            .ok_or_else(|| ApiError::Validation("effective depreciation mapping is missing expense account".into()))?;
+        let accumulated: Uuid = row.get::<Option<Uuid>, _>("accumulated_depreciation_account_id")
+            .ok_or_else(|| ApiError::Validation("effective depreciation mapping is missing accumulated-depreciation account".into()))?;
+        add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+            account_id: expense, debit: amount, credit: Decimal::ZERO,
+            source_type: "depreciation_run".into(), source_id, movement_date: date
+        }, &mut movement_totals)?;
+        add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+            account_id: accumulated, debit: Decimal::ZERO, credit: amount,
+            source_type: "depreciation_run".into(), source_id, movement_date: date
+        }, &mut movement_totals)?;
+    }
+
+    let lifecycle_rows = sqlx::query(
+        "SELECT e.id AS source_id,e.event_type,COALESCE(original.event_type,e.event_type) AS mapping_event_type,          e.effective_date,le.cost_delta,le.accumulated_depreciation_delta,le.proceeds,le.carrying_value_delta,          e.reversal_of,m.fixed_asset_account_id,m.accumulated_depreciation_account_id,          m.offset_account_id,m.proceeds_account_id,m.gain_account_id,m.loss_account_id          FROM asset_lifecycle_events e JOIN asset_lifecycle_book_entries le ON le.event_id=e.id AND le.accounting_book_id=$1          LEFT JOIN asset_lifecycle_events original ON original.id=e.reversal_of          JOIN LATERAL (SELECT m1.* FROM asset_gl_mappings m1 WHERE m1.accounting_book_id=$1            AND m1.event_type=COALESCE(original.event_type,e.event_type) AND m1.is_active AND m1.effective_from<=e.effective_date            ORDER BY m1.effective_from DESC LIMIT 1) m ON TRUE          WHERE e.legal_entity_id=$2 AND e.status='posted' AND e.effective_date>=$3 AND e.effective_date<=$4            AND e.event_type IN ('capitalization','cost_adjustment','disposal','retirement','reversal')",
+    )
+    .bind(input.accounting_book_id)
+    .bind(entity)
+    .bind(period_start)
+    .bind(period_end)
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in lifecycle_rows {
+        let source_id: Uuid = row.get("source_id");
+        let event_type: String = row.get("event_type");
+        let mapped_type: String = row.get("mapping_event_type");
+        let date: NaiveDate = row.get("effective_date");
+        let cost_delta: Decimal = row.get("cost_delta");
+        let accum_delta: Decimal = row.get("accumulated_depreciation_delta");
+        let proceeds: Decimal = row.get("proceeds");
+        let carrying: Decimal = row.get("carrying_value_delta");
+        if event_type == "reversal" {
+            let original: Option<Uuid> = row.get("reversal_of");
+            let original_id = original.ok_or_else(|| ApiError::Validation("reversal has no original lifecycle event".into()))?;
+            let original_batch: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM journal_batches WHERE source_type='lifecycle_event' AND source_id=$1 AND accounting_book_id=$2 AND status='exported'",
+            ).bind(original_id).bind(input.accounting_book_id).fetch_optional(&mut *tx).await?;
+            let batch = original_batch.ok_or_else(|| ApiError::Validation("reversal requires the original exported journal as its exact source evidence".into()))?;
+            let original_lines = sqlx::query(
+                "SELECT account_id,debit,credit FROM journal_lines WHERE journal_batch_id=$1",
+            ).bind(batch).fetch_all(&mut *tx).await?;
+            for line in original_lines {
+                add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+                    account_id: line.get("account_id"),
+                    debit: line.get("credit"),
+                    credit: line.get("debit"),
+                    source_type: "lifecycle_reversal".into(),
+                    source_id,
+                    movement_date: date,
+                }, &mut movement_totals)?;
+            }
+            continue;
+        }
+        if mapped_type == "capitalization" || mapped_type == "cost_adjustment" {
+            let fixed: Uuid = row.get::<Option<Uuid>, _>("fixed_asset_account_id")
+                .ok_or_else(|| ApiError::Validation("effective lifecycle mapping is missing fixed-asset account".into()))?;
+            let offset: Uuid = row.get::<Option<Uuid>, _>("offset_account_id")
+                .ok_or_else(|| ApiError::Validation("effective lifecycle mapping is missing offset account".into()))?;
+            let (debit_account, credit_account, amount) = if cost_delta > Decimal::ZERO {
+                (fixed, offset, cost_delta)
+            } else {
+                (offset, fixed, -cost_delta)
+            };
+            if amount > Decimal::ZERO {
+                add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+                    account_id: debit_account, debit: amount, credit: Decimal::ZERO,
+                    source_type: "lifecycle_event".into(), source_id, movement_date: date
+                }, &mut movement_totals)?;
+                add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+                    account_id: credit_account, debit: Decimal::ZERO, credit: amount,
+                    source_type: "lifecycle_event".into(), source_id, movement_date: date
+                }, &mut movement_totals)?;
+            }
+        } else if mapped_type == "disposal" || mapped_type == "retirement" {
+            let fixed: Uuid = row.get::<Option<Uuid>, _>("fixed_asset_account_id")
+                .ok_or_else(|| ApiError::Validation("disposal mapping is missing fixed-asset account".into()))?;
+            let accumulated: Uuid = row.get::<Option<Uuid>, _>("accumulated_depreciation_account_id")
+                .ok_or_else(|| ApiError::Validation("disposal mapping is missing accumulated-depreciation account".into()))?;
+            if cost_delta > Decimal::ZERO || accum_delta > Decimal::ZERO || proceeds < Decimal::ZERO {
+                return Err(ApiError::Validation("disposal movement source facts have unsupported signs; review the event before reconciliation".into()));
+            }
+            if accum_delta < Decimal::ZERO {
+                add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+                    account_id: accumulated, debit: -accum_delta, credit: Decimal::ZERO,
+                    source_type: "lifecycle_event".into(), source_id, movement_date: date
+                }, &mut movement_totals)?;
+            }
+            if proceeds > Decimal::ZERO {
+                let account: Uuid = row.get::<Option<Uuid>, _>("proceeds_account_id")
+                    .ok_or_else(|| ApiError::Validation("disposal mapping is missing proceeds account".into()))?;
+                add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+                    account_id: account, debit: proceeds, credit: Decimal::ZERO,
+                    source_type: "lifecycle_event".into(), source_id, movement_date: date
+                }, &mut movement_totals)?;
+            }
+            if cost_delta < Decimal::ZERO {
+                add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+                    account_id: fixed, debit: Decimal::ZERO, credit: -cost_delta,
+                    source_type: "lifecycle_event".into(), source_id, movement_date: date
+                }, &mut movement_totals)?;
+            }
+            if carrying < Decimal::ZERO {
+                let account: Uuid = row.get::<Option<Uuid>, _>("loss_account_id")
+                    .ok_or_else(|| ApiError::Validation("disposal mapping is missing loss account".into()))?;
+                add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+                    account_id: account, debit: -carrying, credit: Decimal::ZERO,
+                    source_type: "lifecycle_event".into(), source_id, movement_date: date
+                }, &mut movement_totals)?;
+            } else if carrying > Decimal::ZERO {
+                let account: Uuid = row.get::<Option<Uuid>, _>("gain_account_id")
+                    .ok_or_else(|| ApiError::Validation("disposal mapping is missing gain account".into()))?;
+                add_opening_movement(&mut balances, &opening_dates, OpeningMovement {
+                    account_id: account, debit: Decimal::ZERO, credit: carrying,
+                    source_type: "lifecycle_event".into(), source_id, movement_date: date
+                }, &mut movement_totals)?;
+            }
+        }
+    }
+
+    if movement_totals.0 != movement_totals.1 {
+        return Err(ApiError::Validation(format!(
+            "derived source movements are not balanced under the approved posting matrix (debit {}, credit {})",
+            movement_totals.0, movement_totals.1
+        )));
+    }
+
+    let gl_rows = sqlx::query(
+        "SELECT account_id,debit_balance-credit_balance AS balance FROM gl_balance_import_lines WHERE import_id=$1",
+    )
+    .bind(input.gl_import_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut gl_balances = std::collections::HashMap::new();
+    for row in gl_rows {
+        gl_balances.insert(row.get::<Uuid, _>("account_id"), row.get::<Decimal, _>("balance"));
+    }
+
+    let mut lines = Vec::new();
+    let mut matched = 0i32;
+    let mut unmatched = 0i32;
+    let mut total_difference = Decimal::ZERO;
+    for account in &mapped_accounts {
+        let (subledger, refs) = balances.get(account).ok_or_else(|| ApiError::Validation(format!("mapped account {account} has no opening balance record")))?;
+        let gl_balance = gl_balances.get(account).copied().unwrap_or(Decimal::ZERO);
+        let difference = gl_balance - *subledger;
+        let status = if difference == Decimal::ZERO { matched += 1; "matched" } else {
+            unmatched += 1;
+            total_difference += difference.abs();
+            "unmatched"
+        };
+        lines.push(json!({
+            "account_id": account,
+            "currency": currency.trim(),
+            "opening_plus_movements_balance": subledger.to_string(),
+            "closing_gl_balance": gl_balance.to_string(),
+            "difference_gl_minus_subledger": difference.to_string(),
+            "status": status,
+            "source_references": refs
+        }));
+    }
+    lines.sort_by_key(|line| line["account_id"].as_str().unwrap_or_default().to_string());
+    let excluded = gl_balances.iter()
+        .filter(|(account, _)| !mapped_accounts.contains(account))
+        .map(|(account, balance)| json!({
+            "account_id": account,
+            "closing_gl_balance": balance.to_string(),
+            "status": "excluded_unmapped",
+            "reason": "account is not in the effective-dated asset GL mapping scope"
+        }))
+        .collect::<Vec<_>>();
+    let result = json!({
+        "legal_entity_id": entity,
+        "accounting_book_id": input.accounting_book_id,
+        "accounting_period_id": input.accounting_period_id,
+        "gl_import_id": input.gl_import_id,
+        "balance_basis": "period_end_closing_trial_balance",
+        "closing_date": period_end,
+        "baseline_effective_date": cutoff,
+        "currency": currency.trim(),
+        "matched_count": matched,
+        "unmatched_count": unmatched,
+        "excluded_unmapped_count": excluded.len(),
+        "total_absolute_difference": total_difference.to_string(),
+        "lines": lines,
+        "excluded_unmapped_accounts": excluded,
+        "opening_balance_import_ids": baseline_imports
+    });
+    let run_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO opening_aware_reconciliation_runs(legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,baseline_effective_date,matched_count,unmatched_count,excluded_count,total_difference,result,created_by)          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id",
+    )
+    .bind(entity)
+    .bind(input.accounting_book_id)
+    .bind(input.accounting_period_id)
+    .bind(input.gl_import_id)
+    .bind(cutoff)
+    .bind(matched)
+    .bind(unmatched)
+    .bind(excluded.len() as i32)
+    .bind(total_difference)
+    .bind(&result)
+    .bind(actor.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let result = json!({"id":run_id,"result":result});
+    sqlx::query("UPDATE opening_aware_reconciliation_runs SET result=$2 WHERE id=$1")
+        .bind(run_id)
+        .bind(&result)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(result))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
