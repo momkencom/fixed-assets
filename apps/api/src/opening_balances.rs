@@ -614,6 +614,17 @@ pub async fn approve_opening_balance_import(
     ensure_origin(&headers, &state.web_origin)?;
     let actor = require_permission(&state, &headers, Some("gl:opening_balance:approve")).await?;
     let mut tx = state.pool.begin().await?;
+    let unresolved_conflicts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM opening_balance_evidence_conflicts WHERE import_id=$1 AND status='open'",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if unresolved_conflicts > 0 {
+        return Err(ApiError::Validation(
+            "all opening evidence conflicts must be resolved before package approval".into(),
+        ));
+    }
     let has_lines: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM opening_balance_accounts WHERE import_id=$1)",
     )
