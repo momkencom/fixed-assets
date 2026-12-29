@@ -229,7 +229,7 @@ END;
 $$;
 CREATE TRIGGER journal_lines_immutable_after_export BEFORE INSERT OR UPDATE OR DELETE ON journal_lines FOR EACH ROW EXECUTE FUNCTION protect_exported_journal_lines();
 
-CREATE FUNCTION protect_journal_batch_state() RETURNS trigger LANGUAGE plpgsql AS $
+CREATE FUNCTION protect_journal_batch_state() RETURNS trigger LANGUAGE plpgsql AS $func$
 BEGIN
  IF OLD.status='exported' THEN RAISE EXCEPTION 'exported journal batches are immutable'; END IF;
  IF NEW.status<>'exported' OR OLD.status<>'previewed'
@@ -252,7 +252,7 @@ BEGIN
  END IF;
  RETURN NEW;
 END;
-$;
+$func$;
 CREATE TRIGGER journal_batches_export_transition BEFORE UPDATE ON journal_batches FOR EACH ROW EXECUTE FUNCTION protect_journal_batch_state();
 
 INSERT INTO permissions(name,description) VALUES
