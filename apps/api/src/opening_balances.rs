@@ -394,6 +394,193 @@ pub async fn approve_opening_balance_import(
     tx.commit().await?;
     Ok(Json(view))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct ClosingBalanceLineInput {
+    pub account_id: Uuid,
+    pub debit_balance: String,
+    pub credit_balance: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClosingTrialBalanceImportInput {
+    pub legal_entity_id: Uuid,
+    pub accounting_book_id: Uuid,
+    pub accounting_period_id: Uuid,
+    pub closing_date: NaiveDate,
+    pub currency: String,
+    pub source_reference: String,
+    pub idempotency_key: String,
+    pub lines: Vec<ClosingBalanceLineInput>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClosingTrialBalanceImportView {
+    pub id: Uuid,
+    pub legal_entity_id: Uuid,
+    pub accounting_book_id: Uuid,
+    pub accounting_period_id: Uuid,
+    pub closing_date: NaiveDate,
+    pub currency: String,
+    pub balance_basis: String,
+    pub source_reference: String,
+    pub line_count: i64,
+}
+
+pub async fn import_closing_trial_balance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ClosingTrialBalanceImportInput>,
+) -> Result<Json<ClosingTrialBalanceImportView>, ApiError> {
+    ensure_origin(&headers, &state.web_origin)?;
+    let actor = require_permission(&state, &headers, Some("reconciliation:write")).await?;
+    if input.source_reference.trim().is_empty()
+        || input.source_reference.len() > 160
+        || input.idempotency_key.trim().is_empty()
+        || input.idempotency_key.len() > 120
+        || input.lines.is_empty()
+        || input.lines.len() > 5000
+        || input.currency.trim().len() != 3
+    {
+        return Err(ApiError::Validation("closing trial balance metadata and 1–5000 lines are required".into()));
+    }
+    let currency = input.currency.trim().to_ascii_uppercase();
+    if !currency.chars().all(|c| c.is_ascii_uppercase()) {
+        return Err(ApiError::Validation("currency must be a three-letter ISO code".into()));
+    }
+    let payload = serde_json::to_string(&json!({
+        "entity": input.legal_entity_id,
+        "book": input.accounting_book_id,
+        "period": input.accounting_period_id,
+        "closing_date": input.closing_date,
+        "currency": currency,
+        "source_reference": input.source_reference.trim(),
+        "lines": input.lines.iter().map(|line| json!({
+            "account_id": line.account_id,
+            "debit_balance": line.debit_balance.trim(),
+            "credit_balance": line.credit_balance.trim()
+        })).collect::<Vec<_>>()
+    }))?;
+    let payload_hash = sha256_hex(&payload);
+    let mut tx = state.pool.begin().await?;
+    let scope = sqlx::query(
+        "SELECT b.currency,b.legal_entity_id,p.ends_on FROM accounting_books b          JOIN accounting_periods p ON p.id=$3 AND p.legal_entity_id=b.legal_entity_id          JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id          WHERE b.id=$1 AND b.legal_entity_id=$2 AND ue.user_id=$4 AND b.is_active",
+    )
+    .bind(input.accounting_book_id)
+    .bind(input.legal_entity_id)
+    .bind(input.accounting_period_id)
+    .bind(actor.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let book_currency: String = scope.get("currency");
+    let period_end: NaiveDate = scope.get("ends_on");
+    validate_closing_date(input.closing_date, period_end)?;
+    if book_currency != currency {
+        return Err(ApiError::Validation("closing trial balance currency must match the accounting book; implicit FX conversion is disabled".into()));
+    }
+    if let Some(existing) = sqlx::query(
+        "SELECT id,accounting_book_id,accounting_period_id,closing_date,currency,source_payload_sha256          FROM gl_balance_imports WHERE legal_entity_id=$1 AND idempotency_key=$2 AND is_finalized=TRUE",
+    )
+    .bind(input.legal_entity_id)
+    .bind(input.idempotency_key.trim())
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        if existing.get::<Option<Uuid>, _>("accounting_book_id") != Some(input.accounting_book_id)
+            || existing.get::<Uuid, _>("accounting_period_id") != input.accounting_period_id
+            || existing.get::<Option<NaiveDate>, _>("closing_date") != Some(input.closing_date)
+            || existing.get::<Option<String>, _>("currency").as_deref() != Some(currency.as_str())
+            || existing.get::<Option<String>, _>("source_payload_sha256").as_deref() != Some(payload_hash.as_str())
+        {
+            return Err(ApiError::Validation("closing import idempotency key was reused with a different payload".into()));
+        }
+        let id: Uuid = existing.get("id");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM gl_balance_import_lines WHERE import_id=$1")
+            .bind(id).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(Json(ClosingTrialBalanceImportView {
+            id,
+            legal_entity_id: input.legal_entity_id,
+            accounting_book_id: input.accounting_book_id,
+            accounting_period_id: input.accounting_period_id,
+            closing_date: input.closing_date,
+            currency,
+            balance_basis: "period_end_closing_trial_balance".into(),
+            source_reference: input.source_reference.trim().into(),
+            line_count: count,
+        }));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut debit_total = Decimal::ZERO;
+    let mut credit_total = Decimal::ZERO;
+    for line in &input.lines {
+        if !seen.insert(line.account_id) {
+            return Err(ApiError::Validation("closing trial balance contains duplicate accounts".into()));
+        }
+        let debit = parse_opening_amount(&line.debit_balance, "debit_balance")?;
+        let credit = parse_opening_amount(&line.credit_balance, "credit_balance")?;
+        validate_source_balance(debit, credit)?;
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM gl_accounts WHERE id=$1 AND legal_entity_id=$2 AND is_active)",
+        )
+        .bind(line.account_id)
+        .bind(input.legal_entity_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !active {
+            return Err(ApiError::Validation("closing trial balance account must be active and belong to the selected entity".into()));
+        }
+        debit_total += debit;
+        credit_total += credit;
+    }
+    if debit_total != credit_total {
+        return Err(ApiError::Validation("closing trial balance must balance: debit total differs from credit total".into()));
+    }
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO gl_balance_imports(legal_entity_id,accounting_period_id,source_reference,idempotency_key,imported_by,balance_basis,accounting_book_id,closing_date,currency,source_payload_sha256)          VALUES($1,$2,$3,$4,$5,'period_end_closing_trial_balance',$6,$7,$8,$9) RETURNING id",
+    )
+    .bind(input.legal_entity_id)
+    .bind(input.accounting_period_id)
+    .bind(input.source_reference.trim())
+    .bind(input.idempotency_key.trim())
+    .bind(actor.id)
+    .bind(input.accounting_book_id)
+    .bind(input.closing_date)
+    .bind(&currency)
+    .bind(&payload_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    for line in &input.lines {
+        sqlx::query(
+            "INSERT INTO gl_balance_import_lines(import_id,legal_entity_id,account_id,currency,debit_balance,credit_balance) VALUES($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(id)
+        .bind(input.legal_entity_id)
+        .bind(line.account_id)
+        .bind(&currency)
+        .bind(parse_opening_amount(&line.debit_balance, "debit_balance")?)
+        .bind(parse_opening_amount(&line.credit_balance, "credit_balance")?)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("UPDATE gl_balance_imports SET is_finalized=TRUE WHERE id=$1")
+        .bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(ClosingTrialBalanceImportView {
+        id,
+        legal_entity_id: input.legal_entity_id,
+        accounting_book_id: input.accounting_book_id,
+        accounting_period_id: input.accounting_period_id,
+        closing_date: input.closing_date,
+        currency,
+        balance_basis: "period_end_closing_trial_balance".into(),
+        source_reference: input.source_reference.trim().into(),
+        line_count: input.lines.len() as i64,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
