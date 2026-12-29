@@ -1838,6 +1838,29 @@ mod reconciliation_tests {
         assert_eq!(first["matched_count"], 4);
         assert_eq!(first["unmatched_count"], 0);
         assert_eq!(first["excluded_unmapped_count"], 2);
+
+        let asset_report = crate::gl::run_report(
+            State(state.clone()),
+            headers.clone(),
+            Path("accumulated_depreciation".into()),
+            axum::extract::Query(crate::gl::ReportQuery {
+                legal_entity_id: entity,
+                accounting_book_id: Some(book),
+                from_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                to_date: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                status: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(asset_report.len(), 1);
+        assert_eq!(asset_report[0]["accumulated_depreciation"], "30");
+        assert_eq!(
+            asset_report[0]["opening_source_reference"],
+            "AUDITED-OPENING-2024"
+        );
+
         let second = reconcile_opening_aware(
             State(state.clone()),
             headers,
