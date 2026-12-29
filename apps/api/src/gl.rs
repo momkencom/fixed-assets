@@ -1423,7 +1423,7 @@ mod database_tests {
         assert!(rejected_reversal.is_err());
 
         // Once the original journal is exported, its reversal can be previewed.
-        export_journal(
+        let _ = export_journal(
             State(state.clone()),
             headers.clone(),
             Path(pending_original.batch.id),
