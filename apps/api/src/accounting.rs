@@ -581,12 +581,16 @@ mod prospective_lifecycle_tests {
         NaiveDate::from_ymd_opt(2025, 3, day).unwrap()
     }
 
-    fn adjustment(day: u32, cost: i64, accumulated: i64) -> LifecycleAdjustment {
+    fn adjustment_on(effective_date: NaiveDate, cost: i64, accumulated: i64) -> LifecycleAdjustment {
         LifecycleAdjustment {
-            effective_date: date(day),
+            effective_date,
             cost_delta: Decimal::from(cost),
             accumulated_depreciation_delta: Decimal::from(accumulated),
         }
+    }
+
+    fn adjustment(day: u32, cost: i64, accumulated: i64) -> LifecycleAdjustment {
+        adjustment_on(date(day), cost, accumulated)
     }
 
     #[test]
@@ -632,7 +636,10 @@ mod prospective_lifecycle_tests {
             NaiveDate::from_ymd_opt(2025, 3, 31).unwrap(),
             Decimal::from(1200),
             Decimal::from(200),
-            &[],
+            &[
+                adjustment_on(NaiveDate::from_ymd_opt(2025, 2, 10).unwrap(), 250, 0),
+                adjustment_on(NaiveDate::from_ymd_opt(2025, 2, 20).unwrap(), -250, 0),
+            ],
         );
         assert_eq!(rows[0].depreciation, Decimal::from(100));
         assert_eq!(rows[0].accumulated, Decimal::from(300));
@@ -667,6 +674,210 @@ mod prospective_lifecycle_tests {
         assert!(rows[0].depreciation > Decimal::ZERO);
         assert!(rows[0].depreciation < Decimal::from(100));
         assert_eq!(rows[0].net_book_value, Decimal::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_depreciation_integration_tests {
+    use super::*;
+    use axum::http::header;
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn preview_applies_mid_period_capitalization_after_posted_opening_balance(pool: PgPool) {
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES('accounting_lifecycle_test','unused') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let entity: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES('ACCLIFE1','Accounting Lifecycle Test') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(user)
+            .bind(entity)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let branch: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'ACC','Accounting') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let category: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'ACC','Equipment',12) RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let asset: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'ACC-LIFE-001','Equipment','2025-01-01','2025-01-01',1200,0,12,$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(category)
+        .bind(branch)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let book: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_books(legal_entity_id,code,name,currency) VALUES($1,'FIN','Financial','YER') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let policy: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_policies(accounting_book_id,version,effective_from,created_by) VALUES($1,1,'2025-01-01',$2) RETURNING id",
+        )
+        .bind(book)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO asset_book_balances(legal_entity_id,asset_id,accounting_book_id,policy_id,acquisition_cost,residual_value,useful_life_months,in_service_date) VALUES($1,$2,$3,$4,1200,0,12,'2025-01-01')",
+        )
+        .bind(entity)
+        .bind(asset)
+        .bind(book)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let prior_period: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2025-01-02','2025-01-01','2025-02-28') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let current_period: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2025-03','2025-03-01','2025-03-31') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let posted_run: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,status,currency,total_depreciation,asset_count,snapshot,created_by,posted_by,posted_at) VALUES($1,$2,$3,'posted-opening','posted','YER',200,1,'{}',$4,$4,NOW()) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(prior_period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO depreciation_run_lines(run_id,accounting_book_id,legal_entity_id,asset_id,policy_id,period_start,period_end,opening_accumulated_depreciation,depreciation_amount,closing_accumulated_depreciation,calculation_snapshot) VALUES($1,$2,$3,$4,$5,'2025-01-01','2025-02-28',0,200,200,'{}')",
+        )
+        .bind(posted_run)
+        .bind(book)
+        .bind(entity)
+        .bind(asset)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let event: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by,posted_by,posted_at) VALUES($1,$2,'capitalization',$3,'2025-03-16','posted','cap-mid-period','approved component upgrade',250,'{}','{}',$4,$4,NOW()) RETURNING id",
+        )
+        .bind(entity)
+        .bind(asset)
+        .bind(current_period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,snapshot) VALUES($1,$2,$3,$4,1200,250,1450,200,0,200,'{}')",
+        )
+        .bind(event)
+        .bind(entity)
+        .bind(asset)
+        .bind(book)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let token = "accounting-lifecycle-session";
+        let token_hash = Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(user)
+            .bind(token_hash)
+            .bind(chrono::Utc::now() + chrono::Duration::hours(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = crate::db::AppState {
+            pool,
+            cookie_secure: false,
+            web_origin: "https://app.example".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("momken_session={token}").parse().unwrap(),
+        );
+        headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+
+        let preview = preview_run(
+            State(state),
+            headers,
+            Json(PreviewInput {
+                accounting_book_id: book,
+                accounting_period_id: current_period,
+                idempotency_key: "march-lifecycle-preview".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(preview.asset_count, 1);
+        let line = sqlx::query(
+            "SELECT opening_accumulated_depreciation,depreciation_amount,closing_accumulated_depreciation FROM depreciation_run_lines WHERE run_id=$1 AND asset_id=$2",
+        )
+        .bind(preview.run_id)
+        .bind(asset)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            line.get::<Decimal, _>("opening_accumulated_depreciation"),
+            Decimal::from(200)
+        );
+        let depreciation = line.get::<Decimal, _>("depreciation_amount");
+        assert!(depreciation > Decimal::from(100));
+        assert!(depreciation < Decimal::from(120));
+        assert_eq!(
+            line.get::<Decimal, _>("closing_accumulated_depreciation"),
+            Decimal::from(200) + depreciation
+        );
     }
 }
 
