@@ -304,7 +304,8 @@ fn prospective_schedule(
             let event_date = adjustment.effective_date.max(day_cursor);
             if event_date > day_cursor {
                 let remaining_months = ((useful_life_end.year() - month.year()) * 12
-                    + useful_life_end.month() as i32 - month.month() as i32)
+                    + useful_life_end.month() as i32
+                    - month.month() as i32)
                     .max(1);
                 let remaining_basis = (cost - c.residual_value - accumulated).max(Decimal::ZERO);
                 let monthly = (remaining_basis / Decimal::from(remaining_months))
@@ -317,14 +318,15 @@ fn prospective_schedule(
                 month_depreciation += amount;
             }
             cost += adjustment.cost_delta;
-            accumulated = (accumulated + adjustment.accumulated_depreciation_delta)
-                .max(Decimal::ZERO);
+            accumulated =
+                (accumulated + adjustment.accumulated_depreciation_delta).max(Decimal::ZERO);
             day_cursor = event_date;
             adjustment_index += 1;
         }
         if day_cursor < month_end_date {
             let remaining_months = ((useful_life_end.year() - month.year()) * 12
-                + useful_life_end.month() as i32 - month.month() as i32)
+                + useful_life_end.month() as i32
+                - month.month() as i32)
                 .max(1);
             let remaining_basis = (cost - c.residual_value - accumulated).max(Decimal::ZERO);
             let monthly = (remaining_basis / Decimal::from(remaining_months))
