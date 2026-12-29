@@ -674,14 +674,15 @@ pub async fn approve_opening_balance_import(
     ensure_origin(&headers, &state.web_origin)?;
     let actor = require_permission(&state, &headers, Some("gl:opening_balance:approve")).await?;
     let mut tx = state.pool.begin().await?;
-    let package_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM opening_balance_imports WHERE id=$1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let package_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM opening_balance_imports WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if package_status.as_deref() != Some("pending") {
-        return Err(ApiError::Validation("only pending opening balance packages can be approved".into()));
+        return Err(ApiError::Validation(
+            "only pending opening balance packages can be approved".into(),
+        ));
     }
     let unresolved_conflicts: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM opening_balance_evidence_conflicts WHERE import_id=$1 AND status='open'",
