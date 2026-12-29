@@ -1052,3 +1052,107 @@ mod tests {
         assert_eq!(journal_totals(&lines).unwrap().0, amount);
     }
 }
+
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+    use axum::http::{header,HeaderMap};
+    use chrono::Utc;
+    use sha2::{Digest,Sha256};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn journals_exports_audit_reports_and_reconciliation_are_controlled(pool:PgPool){
+        let user:Uuid=sqlx::query_scalar("INSERT INTO users(username,password_hash) VALUES('gl_flow_test','unused') RETURNING id").fetch_one(&pool).await.unwrap();
+        let role:Uuid=sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'").fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)").bind(user).bind(role).execute(&pool).await.unwrap();
+        let entity:Uuid=sqlx::query_scalar("INSERT INTO legal_entities(code,name,functional_currency) VALUES('GL1','GL Entity','YER') RETURNING id").fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)").bind(user).bind(entity).execute(&pool).await.unwrap();
+        let branch:Uuid=sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id").bind(entity).fetch_one(&pool).await.unwrap();
+        let category:Uuid=sqlx::query_scalar("INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'IT','IT Assets',48) RETURNING id").bind(entity).fetch_one(&pool).await.unwrap();
+        let period:Uuid=sqlx::query_scalar("INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'FY25','2025-01-01','2025-12-31') RETURNING id").bind(entity).fetch_one(&pool).await.unwrap();
+        let book:Uuid=sqlx::query_scalar("INSERT INTO accounting_books(legal_entity_id,code,name,book_type,currency) VALUES($1,'FIN','Financial','financial','YER') RETURNING id").bind(entity).fetch_one(&pool).await.unwrap();
+        let asset:Uuid=sqlx::query_scalar("INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'GL-ASSET-1','Laptop','2025-01-01','2025-01-01',1000,0,48,$4) RETURNING id").bind(entity).bind(category).bind(branch).bind(user).fetch_one(&pool).await.unwrap();
+        let policy:Uuid=sqlx::query_scalar("INSERT INTO depreciation_policies(accounting_book_id,version,method,convention,rounding_scale,effective_from,created_by) VALUES($1,1,'straight_line','full_month',2,'2025-01-01',$2) RETURNING id").bind(book).bind(user).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO asset_book_balances(legal_entity_id,asset_id,accounting_book_id,policy_id,acquisition_cost,residual_value,useful_life_months,in_service_date) VALUES($1,$2,$3,$4,1000,0,48,'2025-01-01')").bind(entity).bind(asset).bind(book).bind(policy).execute(&pool).await.unwrap();
+
+        let token="gl-flow-session";
+        let hash=Sha256::digest(token.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)").bind(user).bind(hash).bind(Utc::now()+chrono::Duration::hours(1)).execute(&pool).await.unwrap();
+        let mut headers=HeaderMap::new();
+        headers.insert(header::COOKIE,format!("momken_session={token}").parse().unwrap());
+        headers.insert(header::ORIGIN,"https://app.example".parse().unwrap());
+        let state=AppState{pool,cookie_secure:false,web_origin:"https://app.example".into()};
+
+        let fixed=create_account(State(state.clone()),headers.clone(),Json(GlAccountInput{legal_entity_id:entity,code:"1500".into(),name:"Fixed Assets".into(),account_type:"asset".into()})).await.unwrap().0;
+        let offset=create_account(State(state.clone()),headers.clone(),Json(GlAccountInput{legal_entity_id:entity,code:"2000".into(),name:"Capitalization Clearing".into(),account_type:"liability".into()})).await.unwrap().0;
+        let expense=create_account(State(state.clone()),headers.clone(),Json(GlAccountInput{legal_entity_id:entity,code:"6100".into(),name:"Other Expense".into(),account_type:"expense".into()})).await.unwrap().0;
+        let payable=create_account(State(state.clone()),headers.clone(),Json(GlAccountInput{legal_entity_id:entity,code:"2100".into(),name:"Other Payable".into(),account_type:"liability".into()})).await.unwrap().0;
+        create_mapping(State(state.clone()),headers.clone(),Json(MappingInput{
+            legal_entity_id:entity,accounting_book_id:book,event_type:"capitalization".into(),effective_from:NaiveDate::from_ymd_opt(2025,1,1).unwrap(),
+            fixed_asset_account_id:Some(fixed.id),accumulated_depreciation_account_id:None,depreciation_expense_account_id:None,
+            offset_account_id:Some(offset.id),proceeds_account_id:None,gain_account_id:None,loss_account_id:None
+        })).await.unwrap();
+
+        let event:Uuid=sqlx::query_scalar("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by,posted_by,posted_at) VALUES($1,$2,'capitalization',$3,'2025-02-01','posted','GL-CAP-1','Capitalization',100,'{}','{}',$4,$4,NOW()) RETURNING id")
+            .bind(entity).bind(asset).bind(period).bind(user).fetch_one(&state.pool).await.unwrap();
+        sqlx::query("INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,1000,100,1100,0,0,0,0,0,'{}')")
+            .bind(event).bind(entity).bind(asset).bind(book).execute(&state.pool).await.unwrap();
+
+        let preview=preview_journal(State(state.clone()),headers.clone(),Json(JournalPreviewInput{source_type:"lifecycle_event".into(),source_id:event,accounting_book_id:Some(book),idempotency_key:"GL-JOURNAL-1".into()})).await.unwrap().0;
+        assert_eq!(preview.batch.status,"previewed");
+        assert_eq!(preview.batch.total_debit,Decimal::from(100));
+        assert_eq!(preview.batch.total_credit,Decimal::from(100));
+        assert_eq!(preview.lines.len(),2);
+        let replay=preview_journal(State(state.clone()),headers.clone(),Json(JournalPreviewInput{source_type:"lifecycle_event".into(),source_id:event,accounting_book_id:Some(book),idempotency_key:"GL-JOURNAL-1".into()})).await.unwrap().0;
+        assert_eq!(replay.batch.id,preview.batch.id);
+        let exported=export_journal(State(state.clone()),headers.clone(),Path(preview.batch.id)).await.unwrap().0;
+        assert_eq!(exported.status,"exported");
+        let exported_again=export_journal(State(state.clone()),headers.clone(),Path(preview.batch.id)).await.unwrap().0;
+        assert_eq!(exported_again.id,exported.id);
+        assert!(sqlx::query("UPDATE journal_lines SET description='tampered' WHERE journal_batch_id=$1").bind(exported.id).execute(&state.pool).await.is_err());
+
+        let import=import_gl_balances(State(state.clone()),headers.clone(),Json(GlBalanceImportInput{
+            legal_entity_id:entity,accounting_period_id:period,source_reference:"TB-FY25".into(),idempotency_key:"TB-IMPORT-1".into(),
+            lines:vec![
+                GlBalanceLineInput{account_id:fixed.id,currency:"YER".into(),debit_balance:"100".into(),credit_balance:"0".into()},
+                GlBalanceLineInput{account_id:offset.id,currency:"YER".into(),debit_balance:"0".into(),credit_balance:"90".into()},
+                GlBalanceLineInput{account_id:expense.id,currency:"YER".into(),debit_balance:"10".into(),credit_balance:"0".into()},
+                GlBalanceLineInput{account_id:payable.id,currency:"YER".into(),debit_balance:"0".into(),credit_balance:"20".into()},
+            ]
+        })).await.unwrap().0;
+        assert_eq!(import.line_count,4);
+        let import_replay=import_gl_balances(State(state.clone()),headers.clone(),Json(GlBalanceImportInput{
+            legal_entity_id:entity,accounting_period_id:period,source_reference:"TB-FY25".into(),idempotency_key:"TB-IMPORT-1".into(),
+            lines:vec![
+                GlBalanceLineInput{account_id:fixed.id,currency:"YER".into(),debit_balance:"100".into(),credit_balance:"0".into()},
+                GlBalanceLineInput{account_id:offset.id,currency:"YER".into(),debit_balance:"0".into(),credit_balance:"90".into()},
+                GlBalanceLineInput{account_id:expense.id,currency:"YER".into(),debit_balance:"10".into(),credit_balance:"0".into()},
+                GlBalanceLineInput{account_id:payable.id,currency:"YER".into(),debit_balance:"0".into(),credit_balance:"20".into()},
+            ]
+        })).await.unwrap().0;
+        assert_eq!(import_replay.id,import.id);
+        let reconcile=reconcile_gl(State(state.clone()),headers.clone(),Json(ReconciliationInput{accounting_book_id:book,accounting_period_id:period,gl_import_id:import.id})).await.unwrap().0;
+        assert_eq!(reconcile.run.matched_count,1);
+        assert_eq!(reconcile.run.unmatched_count,3);
+        assert_eq!(reconcile.lines.len(),4);
+        assert_eq!(reconcile.run.total_difference,Decimal::from(40));
+
+        let report=run_report(State(state.clone()),headers.clone(),Path("cost_roll_forward".into()),Query(ReportQuery{
+            legal_entity_id:entity,accounting_book_id:Some(book),from_date:NaiveDate::from_ymd_opt(2025,1,1).unwrap(),
+            to_date:NaiveDate::from_ymd_opt(2025,12,31).unwrap(),status:None
+        })).await.unwrap().0;
+        assert_eq!(report.len(),1);
+        assert_eq!(report[0]["opening_cost"],"1000");
+        assert_eq!(report[0]["period_change"],"100");
+        assert_eq!(report[0]["closing_cost"],"1100");
+
+        let audit=list_audit_events(State(state.clone()),headers.clone(),Query(AuditQuery{
+            legal_entity_id:entity,object_type:Some("journal_batches".into()),from_date:None,to_date:None,limit:Some(20)
+        })).await.unwrap().0;
+        assert_eq!(audit.len(),2);
+        assert!(audit.iter().all(|event|event.actor_id==user));
+        assert!(sqlx::query("UPDATE audit_events SET action='tampered' WHERE object_type='journal_batches'").execute(&state.pool).await.is_err());
+    }
+}
