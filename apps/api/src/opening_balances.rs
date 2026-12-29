@@ -936,7 +936,7 @@ pub async fn reconcile_opening_aware(
     }
     lines.sort_by_key(|line| line["account_id"].as_str().unwrap_or_default().to_string());
     let excluded = gl_balances.iter()
-        .filter(|(account, _)| !mapped_accounts.contains(account))
+        .filter(|(account, _)| !mapped_accounts.contains(*account))
         .map(|(account, balance)| json!({
             "account_id": account,
             "closing_gl_balance": balance.to_string(),
