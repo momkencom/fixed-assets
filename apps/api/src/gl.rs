@@ -231,10 +231,34 @@ pub async fn create_mapping(
             ));
         }
     }
+    let typed_accounts = [
+        (i.fixed_asset_account_id, "asset"),
+        (i.accumulated_depreciation_account_id, "asset"),
+        (i.depreciation_expense_account_id, "expense"),
+        (i.proceeds_account_id, "asset"),
+        (i.gain_account_id, "revenue"),
+        (i.loss_account_id, "expense"),
+    ];
+    for (account,expected_type) in typed_accounts {
+        if let Some(account_id)=account {
+            let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM gl_accounts WHERE id=$1 AND legal_entity_id=$2 AND account_type=$3 AND is_active)")
+                .bind(account_id).bind(i.legal_entity_id).bind(expected_type).fetch_one(&mut *tx).await?;
+            if !valid{return Err(ApiError::Validation(format!("mapped account must have account_type {expected_type}")));}
+        }
+    }
     let row=sqlx::query_as::<_,GlMapping>("INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,effective_from,fixed_asset_account_id,accumulated_depreciation_account_id,depreciation_expense_account_id,offset_account_id,proceeds_account_id,gain_account_id,loss_account_id,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id,legal_entity_id,accounting_book_id,event_type,effective_from,is_active")
  .bind(i.legal_entity_id).bind(i.accounting_book_id).bind(i.event_type).bind(i.effective_from).bind(i.fixed_asset_account_id).bind(i.accumulated_depreciation_account_id).bind(i.depreciation_expense_account_id).bind(i.offset_account_id).bind(i.proceeds_account_id).bind(i.gain_account_id).bind(i.loss_account_id).bind(actor.id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(row))
+}
+
+#[derive(Deserialize)]
+pub struct MappingQuery { pub legal_entity_id:Uuid, pub accounting_book_id:Option<Uuid> }
+pub async fn list_mappings(State(s):State<AppState>,h:HeaderMap,Query(q):Query<MappingQuery>)->Result<Json<Vec<GlMapping>>,ApiError>{
+    let actor=require_permission(&s,&h,Some("gl:read")).await?;
+    let rows=sqlx::query_as::<_,GlMapping>("SELECT m.id,m.legal_entity_id,m.accounting_book_id,m.event_type,m.effective_from,m.is_active FROM asset_gl_mappings m JOIN user_legal_entities ue ON ue.legal_entity_id=m.legal_entity_id WHERE ue.user_id=$1 AND m.legal_entity_id=$2 AND ($3::uuid IS NULL OR m.accounting_book_id=$3) ORDER BY m.accounting_book_id,m.event_type,m.effective_from DESC")
+        .bind(actor.id).bind(q.legal_entity_id).bind(q.accounting_book_id).fetch_all(&s.pool).await?;
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize)]
