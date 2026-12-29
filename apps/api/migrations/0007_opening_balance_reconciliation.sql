@@ -104,7 +104,7 @@ CREATE INDEX asset_opening_accum_scope_idx
 -- Pending packages may be corrected by replacing the package through a superseding
 -- import. Once approved, both the header and its evidence lines are immutable.
 CREATE FUNCTION prevent_approved_opening_balance_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $
+LANGUAGE plpgsql AS $line_guard$
 DECLARE package_status VARCHAR(16);
 BEGIN
   -- On UPDATE, protect both the source and destination package. Checking only
@@ -126,7 +126,7 @@ BEGIN
   IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
   RETURN NEW;
 END;
-$;
+$line_guard$;
 
 CREATE FUNCTION prevent_approved_opening_balance_header_mutation() RETURNS trigger
 LANGUAGE plpgsql AS $header_guard$
