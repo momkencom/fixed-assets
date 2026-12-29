@@ -173,7 +173,11 @@ struct CalcInput {
 }
 #[derive(Clone, Debug, FromRow)]
 struct LifecycleAdjustment {
+    id: Uuid,
     effective_date: NaiveDate,
+    event_type: String,
+    disposal_percent: Option<Decimal>,
+    reversal_of: Option<Uuid>,
     cost_delta: Decimal,
     accumulated_depreciation_delta: Decimal,
 }
@@ -277,11 +281,14 @@ fn prospective_schedule(
         month_start(c.in_service_date).max(period_start)
     };
     let mut adjustment_index = 0usize;
+    let mut removed_period_depreciation: Vec<(Uuid, Decimal)> = Vec::new();
+    let mut period_depreciation_balance = Decimal::ZERO;
     while adjustment_index < adjustments.len()
         && adjustments[adjustment_index].effective_date < cursor
     {
         cost += adjustments[adjustment_index].cost_delta;
-        accumulated += adjustments[adjustment_index].accumulated_depreciation_delta;
+        accumulated = (accumulated + adjustments[adjustment_index].accumulated_depreciation_delta)
+            .max(Decimal::ZERO);
         adjustment_index += 1;
     }
     let mut output = Vec::new();
@@ -316,6 +323,29 @@ fn prospective_schedule(
                     .min(remaining_basis);
                 accumulated += amount;
                 month_depreciation += amount;
+                period_depreciation_balance += amount;
+            }
+            if adjustment.event_type == "disposal" || adjustment.event_type == "retirement" {
+                let ratio = adjustment
+                    .disposal_percent
+                    .unwrap_or(Decimal::from(100))
+                    / Decimal::from(100);
+                let removed = (period_depreciation_balance * ratio)
+                    .round_dp(c.rounding_scale as u32);
+                accumulated = (accumulated - removed).max(Decimal::ZERO);
+                period_depreciation_balance =
+                    (period_depreciation_balance - removed).max(Decimal::ZERO);
+                removed_period_depreciation.push((adjustment.id, removed));
+            } else if adjustment.event_type == "reversal" {
+                if let Some(original_id) = adjustment.reversal_of {
+                    if let Some((_, removed)) = removed_period_depreciation
+                        .iter()
+                        .find(|(event_id, _)| *event_id == original_id)
+                    {
+                        accumulated += *removed;
+                        period_depreciation_balance += *removed;
+                    }
+                }
             }
             cost += adjustment.cost_delta;
             accumulated =
@@ -337,6 +367,7 @@ fn prospective_schedule(
                 .min(remaining_basis);
             accumulated += amount;
             month_depreciation += amount;
+            period_depreciation_balance += amount;
         }
         output.push(ScheduleLine {
             period_start: month,
@@ -403,7 +434,7 @@ pub async fn preview_run(
                 .bind(c.asset_id).bind(i.accounting_book_id).bind(last_posted_end)
                 .fetch_one(&mut *tx).await?;
         let opening = c.posted_accumulated + prior_entries.1;
-        let adjustments = sqlx::query_as::<_,LifecycleAdjustment>("SELECT e.effective_date,le.cost_delta,le.accumulated_depreciation_delta FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date >= $3 AND e.effective_date <= $4 ORDER BY e.effective_date,e.created_at")
+        let adjustments = sqlx::query_as::<_,LifecycleAdjustment>("SELECT e.id,e.effective_date,e.event_type,e.disposal_percent,e.reversal_of,le.cost_delta,le.accumulated_depreciation_delta FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date >= $3 AND e.effective_date <= $4 ORDER BY e.effective_date,e.created_at")
             .bind(c.asset_id).bind(i.accounting_book_id).bind(scope.2).bind(scope.3)
             .fetch_all(&mut *tx).await?;
         let rows = prospective_schedule(&c, scope.2, scope.3, cost_at_start, opening, &adjustments);
@@ -411,7 +442,7 @@ pub async fn preview_run(
         if amount > Decimal::ZERO {
             let closing = rows.last().map(|x| x.accumulated).unwrap_or(opening);
             total += amount;
-            let snapshot = json!({"asset_id":c.asset_id,"policy_id":c.policy_id,"basis":(cost_at_start-c.residual_value-opening).to_string(),"convention":c.convention,"rounding_scale":c.rounding_scale,"retirement_date":c.retirement_date,"opening_accumulated":opening.to_string(),"closing_accumulated":closing.to_string(),"lifecycle_adjustments":adjustments.iter().map(|event|json!({"effective_date":event.effective_date,"cost_delta":event.cost_delta.to_string(),"accumulated_depreciation_delta":event.accumulated_depreciation_delta.to_string()})).collect::<Vec<_>>(),"schedule":rows.iter().map(|x|json!({"period_start":x.period_start,"depreciation":x.depreciation.to_string(),"accumulated":x.accumulated.to_string(),"net_book_value":x.net_book_value.to_string()})).collect::<Vec<_>>()});
+            let snapshot = json!({"asset_id":c.asset_id,"policy_id":c.policy_id,"basis":(cost_at_start-c.residual_value-opening).to_string(),"convention":c.convention,"rounding_scale":c.rounding_scale,"retirement_date":c.retirement_date,"opening_accumulated":opening.to_string(),"closing_accumulated":closing.to_string(),"lifecycle_adjustments":adjustments.iter().map(|event|json!({"event_id":event.id,"effective_date":event.effective_date,"event_type":event.event_type,"disposal_percent":event.disposal_percent.map(|v|v.to_string()),"reversal_of":event.reversal_of,"cost_delta":event.cost_delta.to_string(),"accumulated_depreciation_delta":event.accumulated_depreciation_delta.to_string()})).collect::<Vec<_>>(),"schedule":rows.iter().map(|x|json!({"period_start":x.period_start,"depreciation":x.depreciation.to_string(),"accumulated":x.accumulated.to_string(),"net_book_value":x.net_book_value.to_string()})).collect::<Vec<_>>()});
             lines.push((c.asset_id, c.policy_id, amount, opening, closing, snapshot));
         }
     }
@@ -583,7 +614,11 @@ mod prospective_lifecycle_tests {
 
     fn adjustment_on(effective_date: NaiveDate, cost: i64, accumulated: i64) -> LifecycleAdjustment {
         LifecycleAdjustment {
+            id: Uuid::new_v4(),
             effective_date,
+            event_type: "cost_adjustment".into(),
+            disposal_percent: None,
+            reversal_of: None,
             cost_delta: Decimal::from(cost),
             accumulated_depreciation_delta: Decimal::from(accumulated),
         }
@@ -620,7 +655,11 @@ mod prospective_lifecycle_tests {
             date(31),
             Decimal::from(1200),
             Decimal::from(200),
-            &[adjustment(16, -300, -50)],
+            &[LifecycleAdjustment {
+                event_type: "disposal".into(),
+                disposal_percent: Some(Decimal::from(25)),
+                ..adjustment(16, -300, -50)
+            }],
         );
         assert_eq!(rows.len(), 1);
         assert!(rows[0].depreciation < Decimal::from(100));
@@ -638,7 +677,11 @@ mod prospective_lifecycle_tests {
             Decimal::from(200),
             &[
                 adjustment_on(NaiveDate::from_ymd_opt(2025, 2, 10).unwrap(), 250, 0),
-                adjustment_on(NaiveDate::from_ymd_opt(2025, 2, 20).unwrap(), -250, 0),
+                LifecycleAdjustment {
+                    event_type: "reversal".into(),
+                    reversal_of: Some(Uuid::nil()),
+                    ..adjustment_on(NaiveDate::from_ymd_opt(2025, 2, 20).unwrap(), -250, 0)
+                },
             ],
         );
         assert_eq!(rows[0].depreciation, Decimal::from(100));
@@ -668,7 +711,11 @@ mod prospective_lifecycle_tests {
             date(31),
             Decimal::from(1200),
             Decimal::from(200),
-            &[adjustment(16, -1200, -200)],
+            &[LifecycleAdjustment {
+                event_type: "retirement".into(),
+                disposal_percent: Some(Decimal::from(100)),
+                ..adjustment(16, -1200, -200)
+            }],
         );
         assert_eq!(rows.len(), 1);
         assert!(rows[0].depreciation > Decimal::ZERO);
