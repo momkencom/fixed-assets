@@ -1,4 +1,4 @@
-use crate::{auth::require_permission, db::AppState, error::ApiError};
+use crate::{auth::{ensure_origin, require_permission}, db::AppState, error::ApiError};
 use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
@@ -42,6 +42,7 @@ pub async fn create_category(
     h: HeaderMap,
     Json(i): Json<CategoryInput>,
 ) -> Result<Json<Category>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let u = require_permission(&s, &h, Some("assets:write")).await?;
     let code = i.code.trim().to_uppercase();
     let name = i.name.trim();
@@ -130,6 +131,7 @@ pub async fn create_asset(
     h: HeaderMap,
     Json(i): Json<AssetInput>,
 ) -> Result<Json<Asset>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let u = require_permission(&s, &h, Some("assets:write")).await?;
     let (tag, name, cost, residual, status) = validate(&i)?;
     let inserted=sqlx::query_scalar::<_,Uuid>("INSERT INTO assets(legal_entity_id,category_id,branch_id,location_id,asset_tag,name,description,serial_number,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,status,created_by) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15 WHERE EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$15 AND legal_entity_id=$1) AND EXISTS(SELECT 1 FROM branches WHERE id=$3 AND legal_entity_id=$1) AND EXISTS(SELECT 1 FROM asset_categories WHERE id=$2 AND legal_entity_id=$1) AND ($4::uuid IS NULL OR EXISTS(SELECT 1 FROM locations WHERE id=$4 AND branch_id=$3)) RETURNING id")
@@ -142,6 +144,7 @@ pub async fn update_asset(
     Path(id): Path<Uuid>,
     Json(i): Json<AssetInput>,
 ) -> Result<Json<Asset>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let u = require_permission(&s, &h, Some("assets:write")).await?;
     let (tag, name, cost, residual, status) = validate(&i)?;
     let updated=sqlx::query_scalar::<_,Uuid>("UPDATE assets a SET category_id=$3,branch_id=$4,location_id=$5,asset_tag=$6,name=$7,description=$8,serial_number=$9,acquisition_date=$10,in_service_date=$11,acquisition_cost=$12,residual_value=$13,useful_life_months=$14,status=$15,updated_at=NOW() WHERE a.id=$1 AND a.legal_entity_id=$2 AND EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$16 AND legal_entity_id=$2) AND EXISTS(SELECT 1 FROM branches b WHERE b.id=$4 AND b.legal_entity_id=$2) AND EXISTS(SELECT 1 FROM asset_categories c WHERE c.id=$3 AND c.legal_entity_id=$2) AND ($5::uuid IS NULL OR EXISTS(SELECT 1 FROM locations l WHERE l.id=$5 AND l.branch_id=$4)) RETURNING a.id")
