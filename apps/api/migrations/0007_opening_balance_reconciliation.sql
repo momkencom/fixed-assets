@@ -119,10 +119,13 @@ END;
 $$;
 
 CREATE FUNCTION prevent_approved_opening_balance_header_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql AS $
 BEGIN
   IF OLD.status = 'approved' THEN
     RAISE EXCEPTION 'approved opening balance package is immutable';
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
   END IF;
   IF OLD.status <> NEW.status AND NEW.status = 'approved'
      AND (NEW.approved_by IS NULL OR NEW.approved_at IS NULL) THEN
@@ -130,7 +133,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$$;
+$;
 
 CREATE TRIGGER opening_balance_header_immutable
   BEFORE UPDATE OR DELETE ON opening_balance_imports
