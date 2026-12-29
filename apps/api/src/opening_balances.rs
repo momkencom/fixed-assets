@@ -52,6 +52,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::str::FromStr;
 use sqlx::Row;
 use uuid::Uuid;
 
