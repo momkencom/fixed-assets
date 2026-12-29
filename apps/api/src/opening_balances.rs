@@ -1554,9 +1554,12 @@ mod reconciliation_tests {
         .await
         .unwrap()
         .0;
-        approve_opening_balance_import(State(state.clone()), headers.clone(), Path(opening.id))
-            .await
-            .unwrap();
+        let approved =
+            approve_opening_balance_import(State(state.clone()), headers.clone(), Path(opening.id))
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(approved.status, "approved");
 
         let closing = import_closing_trial_balance(
             State(state.clone()),
