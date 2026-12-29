@@ -23,6 +23,22 @@ CREATE TABLE inventory_campaigns (
  FOREIGN KEY(category_id,legal_entity_id) REFERENCES asset_categories(id,legal_entity_id),
  UNIQUE(legal_entity_id,code), UNIQUE(id,legal_entity_id)
 );
+CREATE TABLE inventory_campaign_expected_assets (
+ campaign_id UUID NOT NULL,
+ legal_entity_id UUID NOT NULL,
+ asset_id UUID NOT NULL,
+ expected_branch_id UUID NOT NULL,
+ expected_location_id UUID,
+ expected_custodian_user_id UUID,
+ captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ PRIMARY KEY(campaign_id,asset_id),
+ FOREIGN KEY(campaign_id,legal_entity_id) REFERENCES inventory_campaigns(id,legal_entity_id) ON DELETE RESTRICT,
+ FOREIGN KEY(asset_id,legal_entity_id) REFERENCES assets(id,legal_entity_id) ON DELETE RESTRICT,
+ FOREIGN KEY(expected_branch_id,legal_entity_id) REFERENCES branches(id,legal_entity_id) ON DELETE RESTRICT,
+ FOREIGN KEY(expected_location_id,expected_branch_id) REFERENCES locations(id,branch_id),
+ FOREIGN KEY(expected_custodian_user_id) REFERENCES users(id)
+);
+CREATE INDEX inventory_campaign_expected_assets_idx ON inventory_campaign_expected_assets(campaign_id,asset_id);
 CREATE TABLE inventory_scan_attempts (
  id UUID PRIMARY KEY DEFAULT gen_random_uuid(), campaign_id UUID NOT NULL, legal_entity_id UUID NOT NULL,
  client_event_id VARCHAR(120) NOT NULL, raw_identifier VARCHAR(160) NOT NULL, asset_id UUID REFERENCES assets(id) ON DELETE RESTRICT,

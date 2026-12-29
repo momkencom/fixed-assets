@@ -132,3 +132,30 @@ API:
 - `POST /api/inventory-discrepancies/{id}/resolve`
 
 This increment is API-first. Native mobile applications, camera/scanner hardware integrations, printable label templates and background bulk synchronization are not included; offline-tolerant clients can safely replay individual scan events using their client event IDs.
+
+## GL integration, audit, reports and reconciliation (Issue #7)
+
+The GL layer is an export boundary, not a replacement general ledger. Entity-scoped GL accounts and effective-dated, book-specific mappings drive balanced journal previews for posted depreciation runs and supported lifecycle transactions. Capitalizations/cost adjustments use fixed-asset and offset accounts; disposals/retirements remove gross cost and accumulated depreciation and recognize proceeds plus gain/loss; reversals invert the original journal lines. Transfers remain non-financial events.
+
+Journal batches are previewed before export. Export validates the source period, active accounts, currency consistency, stored totals, line count and exact debit/credit balance. Exported batches and lines are immutable; retries return the same batch and do not duplicate entries. Account mappings are versioned and append-only.
+
+GL trial-balance imports are entity-, period- and currency-scoped, balanced, immutable and idempotent. Reconciliation compares imported account balances with cumulative exported subledger movements through the selected period, and stores matched/unmatched differences plus source journal batch references.
+
+Append-only audit events capture actor, action, object, timestamp, effective date where available, correlation/source reference and before/after snapshots for depreciation, lifecycle, custody, inventory, GL imports, journal exports and reconciliation runs. Auditors receive read-only GL, audit and report permissions.
+
+Financial reports include asset register, cost roll-forward, accumulated depreciation, depreciation expense, net book value, additions/disposals and asset movements. Financial reports are book-scoped and accept legal entity, date range and optional status filters.
+
+API:
+- `GET|POST /api/gl/accounts`
+- `GET|POST /api/gl/mappings`
+- `POST /api/gl/journals/preview`
+- `GET /api/gl/journals/{id}`
+- `POST /api/gl/journals/{id}/export`
+- `POST /api/gl/balances/import`
+- `POST /api/gl/reconciliation`
+- `GET /api/reports/{report_type}`
+- `GET /api/audit-events`
+
+Supported report types: `asset_register`, `cost_roll_forward`, `accumulated_depreciation`, `depreciation_expense`, `net_book_value`, `additions_disposals`, and `asset_movements`.
+
+This increment creates exportable balanced journal batches and reconciliation evidence. It does not write directly into an external ERP/GL, replace the general ledger, or certify jurisdiction-specific compliance. Subledger reconciliation assumes the imported trial balance and exported journal history share the same opening-balance baseline.
