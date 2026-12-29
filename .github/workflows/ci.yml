@@ -5,6 +5,10 @@ on:
   push:
     branches: ["**"]
   workflow_dispatch:
+
+concurrency:
+  group: fixed-assets-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -37,7 +41,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: . -> target
+          workspaces: apps/api -> apps/api/target
       - run: cargo fmt --all -- --check
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets -- -D warnings

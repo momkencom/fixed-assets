@@ -9,7 +9,7 @@ An independent enterprise fixed-asset management platform focused on controlled 
 - [ ] Asset register and opening imports (#3).
 - [ ] Accounting books and depreciation engine (#4).
 - [ ] Asset lifecycle backend implementation (#5, in review).
-- [ ] Custody and physical inventory (#6).
+- [ ] Custody and physical inventory backend implementation (#6, in review).
 - [ ] GL, audit reporting and reconciliation (#7).
 
 ## Technology
@@ -107,4 +107,28 @@ API:
 
 Retirement depreciation cutoff follows the book's convention: `full_month` includes the retirement month, `next_month` stops in the retirement month, and `daily_prorata` accrues through the effective retirement date. Reversed retirement events no longer impose a cutoff.
 
-Lifecycle book entries are a separate immutable subledger. They preserve reconciliation evidence without rewriting opening book balances or posted depreciation snapshots. Cost-basis integration into future depreciation calculations and general-ledger journals remain subsequent accounting work; journal generation/export is Issue #7.
+Lifecycle book entries are an immutable per-book subledger. Depreciation previews incorporate effective-dated capitalization, cost adjustments, partial disposals and reversals without rewriting opening balances or posted depreciation snapshots. General-ledger journal generation/export remains Issue #7.
+
+
+## Custody and physical inventory (Issue #6)
+
+Custody is recorded as an effective-dated append-only history. Assigning a user, changing custody, or clearing custody creates a new event with reason, evidence reference, actor and recorded timestamp. A custodian must be an active user assigned to the same legal entity.
+
+Assets can receive one active QR identifier and one active barcode identifier. Generated identifier values are globally unique and resolve to the asset; the API returns the exact value for label/QR rendering by a client.
+
+Physical inventory campaigns are scoped to a legal entity, responsible branch, and optional location/category. Campaigns transition from draft to active to completed. Active campaigns accept scans and manual tag entry. Each scan carries a client-generated event ID, so offline clients can queue scans and replay them safely after reconnecting. Replays are idempotent; unknown and duplicate identifiers are retained as explicit scan exceptions rather than replacing valid captures.
+
+Completing a campaign reconciles expected assets against captured scans and records missing, unexpected, moved and custody-mismatch discrepancies with expected/observed snapshots. Authorized resolution records the outcome, reason, evidence reference, actor and timestamp. Resolution history is immutable.
+
+API:
+- `GET|POST /api/assets/{id}/custody`
+- `GET|POST /api/assets/{id}/identifiers`
+- `POST /api/inventory-campaigns`
+- `GET /api/inventory-campaigns/{id}`
+- `POST /api/inventory-campaigns/{id}/start`
+- `GET|POST /api/inventory-campaigns/{id}/scans`
+- `POST /api/inventory-campaigns/{id}/complete`
+- `GET /api/inventory-campaigns/{id}/discrepancies`
+- `POST /api/inventory-discrepancies/{id}/resolve`
+
+This increment is API-first. Native mobile applications, camera/scanner hardware integrations, printable label templates and background bulk synchronization are not included; offline-tolerant clients can safely replay individual scan events using their client event IDs.
