@@ -1,10 +1,13 @@
+mod assets;
 mod auth;
 mod config;
 mod db;
 mod error;
+mod imports;
 mod organization;
 mod users;
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{get, post},
     Router,
 };
@@ -25,6 +28,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { axum::Json(serde_json::json!({"status":"ok"})) }),
         )
         .route("/api/auth/login", post(auth::login))
+        .route(
+            "/api/assets",
+            get(assets::list_assets).post(assets::create_asset),
+        )
+        .route("/api/assets/{id}", axum::routing::put(assets::update_asset))
+        .route(
+            "/api/asset-categories",
+            get(assets::list_categories).post(assets::create_category),
+        )
+        .route("/api/imports/assets/preview", post(imports::preview_assets))
+        .route(
+            "/api/imports/assets/{id}/confirm",
+            post(imports::confirm_assets),
+        )
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
         .route(
@@ -47,12 +64,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/admin/accounting-periods/{id}/close",
             post(organization::close_period),
         )
+        .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .with_state(state)
         .layer(
             CorsLayer::new()
                 .allow_origin(config.web_origin.parse::<http::HeaderValue>()?)
                 .allow_credentials(true)
-                .allow_methods([http::Method::GET, http::Method::POST, http::Method::OPTIONS])
+                .allow_methods([
+                    http::Method::GET,
+                    http::Method::POST,
+                    http::Method::PUT,
+                    http::Method::OPTIONS,
+                ])
                 .allow_headers([http::header::CONTENT_TYPE]),
         )
         .layer(TraceLayer::new_for_http());

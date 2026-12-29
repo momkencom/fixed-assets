@@ -51,3 +51,22 @@ Administration endpoints require an active session and explicit permission. Defa
 Passwords use Argon2id. Random session tokens are stored only as SHA-256 hashes. Cookies are HttpOnly and SameSite=Lax; enable `COOKIE_SECURE=true` behind HTTPS. Configure CORS narrowly. Before production, add rate limiting, password reset/rotation, session revocation UI, backup/restore drills and an independent security review.
 
 This foundation is not a production-ready accounting system. No IFRS or local tax compliance is claimed.
+
+## Asset register and opening imports
+
+The asset register is scoped by legal entity and supports categories, branches, optional locations, asset tags, serial numbers, acquisition/in-service dates, decimal acquisition and residual values, useful life in months, status filters, search and stable pagination.
+
+Opening imports accept CSV, XLSX and XLS files (maximum upload size 5 MB). Uploads are staged for preview; each row reports validation errors and no asset is created until confirmation. Confirmation runs in a database transaction, records created/skipped/rejected counts, and is safe to retry after completion. Duplicate asset tags and serial numbers are checked during preview and protected by database uniqueness constraints at commit time.
+
+Required import columns: `asset_tag`, `name`, `category_code`, `branch_code`, `acquisition_date`, `in_service_date`, `acquisition_cost`, `residual_value`, and `useful_life_months`. Dates use `YYYY-MM-DD`; monetary values are decimal strings. `serial_number` and `description` are optional. Category and branch codes must already exist within the selected legal entity.
+
+A starter file is available at [docs/templates/assets-opening-template.csv](docs/templates/assets-opening-template.csv).
+
+API:
+- `GET|POST /api/asset-categories`
+- `GET|POST /api/assets`
+- `PUT /api/assets/{id}`
+- `POST /api/imports/assets/preview` (multipart fields: `legal_entity_id`, `file`)
+- `POST /api/imports/assets/{id}/confirm`
+
+The first import iteration stages and validates asset master data only. Opening accumulated depreciation, book-specific balances, historical depreciation schedules, and migration reconciliation remain in later accounting/migration phases.

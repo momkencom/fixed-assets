@@ -1,17 +1,20 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Building2, CalendarDays, Languages, LockKeyhole, LogOut, ShieldCheck, Users } from "lucide-react";
+import { Building2, CalendarDays, Languages, LockKeyhole, LogOut, ShieldCheck, Users, Search, Upload, Package } from "lucide-react";
 
 type User = { id: string; username: string; permissions: string[] };
 type Entity = { id: string; code: string; name: string; functional_currency: string };
 type Branch = { id: string; legal_entity_id: string; code: string; name: string };
 type Period = { id: string; legal_entity_id: string; code: string; starts_on: string; ends_on: string; status: string };
+type AssetCategory = { id: string; legal_entity_id: string; code: string; name: string; default_useful_life_months: number };
+type Asset = { id: string; asset_tag: string; name: string; category_code: string; serial_number: string | null; acquisition_cost: string; status: string; useful_life_months: number };
+type ImportPreview = { batch_id: string; total_rows: number; accepted_rows: number; rejected_rows: number; rows: { row_number: number; status: string; errors: string[]; asset_tag: string | null; name: string | null }[] };
 const api = import.meta.env.VITE_API_URL ?? "";
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`${api}${path}`, {
     credentials: "include",
     ...init,
-    headers: { ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers },
+    headers: { ...(init.body && !(init.body instanceof FormData) ? { "Content-Type": "application/json" } : {}), ...init.headers },
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload.error ?? "Request failed");
@@ -29,6 +32,29 @@ export default function App() {
   const [entities, setEntities] = useState<Entity[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [periods, setPeriods] = useState<Period[]>([]);
+  const [assetCategories, setAssetCategories] = useState<AssetCategory[]>([]);
+  const [assetRows, setAssetRows] = useState<Asset[]>([]);
+  const [assetSearch, setAssetSearch] = useState("");
+  const [assetPage, setAssetPage] = useState(1);
+  const [assetTotal, setAssetTotal] = useState(0);
+  const [assetBranchFilter, setAssetBranchFilter] = useState("");
+  const [assetCategoryFilter, setAssetCategoryFilter] = useState("");
+  const [assetStatusFilter, setAssetStatusFilter] = useState("");
+  const [assetTag, setAssetTag] = useState("");
+  const [assetName, setAssetName] = useState("");
+  const [assetCategoryId, setAssetCategoryId] = useState("");
+  const [assetBranchId, setAssetBranchId] = useState("");
+  const [assetAcquisitionDate, setAssetAcquisitionDate] = useState("");
+  const [assetServiceDate, setAssetServiceDate] = useState("");
+  const [assetCost, setAssetCost] = useState("");
+  const [assetResidual, setAssetResidual] = useState("0");
+  const [assetLife, setAssetLife] = useState("60");
+  const [categoryCode, setCategoryCode] = useState("");
+  const [categoryName, setCategoryName] = useState("");
+  const [categoryLife, setCategoryLife] = useState("60");
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
+  const [importSummary, setImportSummary] = useState<{ created_count: number; skipped_count: number; rejected_count: number } | null>(null);
   const [selectedEntity, setSelectedEntity] = useState("");
   const [entityCode, setEntityCode] = useState("");
   const [entityName, setEntityName] = useState("");
@@ -44,6 +70,15 @@ export default function App() {
 
   const t = (ar: string, en: string) => english ? en : ar;
 
+  function assetListUrl(entityId: string, page: number) {
+    const params = new URLSearchParams({ legal_entity_id: entityId, page: String(page), page_size: "25" });
+    if (assetBranchFilter) params.set("branch_id", assetBranchFilter);
+    if (assetCategoryFilter) params.set("category_id", assetCategoryFilter);
+    if (assetStatusFilter) params.set("status", assetStatusFilter);
+    if (assetSearch.trim()) params.set("search", assetSearch.trim());
+    return "/api/assets?" + params.toString();
+  }
+
   async function refreshWorkspace() {
     const [entityRows, branchRows, periodRows] = await Promise.all([
       request<Entity[]>("/api/admin/legal-entities"),
@@ -54,6 +89,16 @@ export default function App() {
     setBranches(branchRows);
     setPeriods(periodRows);
     if (!selectedEntity && entityRows.length) setSelectedEntity(entityRows[0].id);
+    if (user?.permissions.includes("assets:read")) {
+      const entityId = selectedEntity || entityRows[0]?.id || "";
+      const [cats, page] = await Promise.all([
+        request<AssetCategory[]>("/api/asset-categories?legal_entity_id=" + entityId),
+        request<{ items: Asset[]; total: number }>(assetListUrl(entityId, assetPage)),
+      ]);
+      setAssetCategories(cats); setAssetRows(page.items); setAssetTotal(page.total);
+      if (!assetCategoryId && cats.length) setAssetCategoryId(cats[0].id);
+      if (!assetBranchId && branchRows.length) setAssetBranchId(branchRows[0].id);
+    }
   }
 
   useEffect(() => {
@@ -85,6 +130,9 @@ export default function App() {
     setEntities([]);
     setBranches([]);
     setPeriods([]);
+    setAssetRows([]);
+    setAssetCategories([]);
+    setImportPreview(null);
   }
 
   async function runAction(action: () => Promise<void>) {
@@ -220,6 +268,65 @@ export default function App() {
               </form>
             )}
           </div>
+
+
+          {can("assets:read") && (
+            <section className="asset-workspace">
+              <div className="section-heading"><div><span className="eyebrow">{t("إدارة الأصول", "ASSET MANAGEMENT")}</span><h2><Package size={20} />{t("سجل الأصول الثابتة", "Fixed asset register")}</h2></div></div>
+              {can("assets:write") && (
+                <form className="asset-form" onSubmit={e => submitAction(e, async () => {
+                  await request("/api/assets", { method: "POST", body: JSON.stringify({ legal_entity_id: selectedEntity, category_id: assetCategoryId, branch_id: assetBranchId, asset_tag: assetTag, name: assetName, acquisition_date: assetAcquisitionDate, in_service_date: assetServiceDate, acquisition_cost: assetCost, residual_value: assetResidual, useful_life_months: Number(assetLife), status: "active" }) });
+                  setAssetTag(""); setAssetName(""); setAssetCost(""); setAssetResidual("0");
+                  await refreshWorkspace();
+                })}>
+                  <h3>{t("تسجيل أصل جديد", "Register an asset")}</h3>
+                  <div className="asset-fields">
+                    <label>{t("رقم الأصل", "Asset tag")}<input value={assetTag} onChange={e=>setAssetTag(e.target.value)} required /></label>
+                    <label>{t("اسم الأصل", "Asset name")}<input value={assetName} onChange={e=>setAssetName(e.target.value)} required /></label>
+                    <label>{t("التصنيف", "Category")}<select value={assetCategoryId} onChange={e=>setAssetCategoryId(e.target.value)} required>{assetCategories.map(x=><option key={x.id} value={x.id}>{x.code} — {x.name}</option>)}</select></label>
+                    <label>{t("الفرع", "Branch")}<select value={assetBranchId} onChange={e=>setAssetBranchId(e.target.value)} required>{branches.filter(x=>x.legal_entity_id===selectedEntity).map(x=><option key={x.id} value={x.id}>{x.code} — {x.name}</option>)}</select></label>
+                    <label>{t("تاريخ الاقتناء", "Acquisition date")}<input type="date" value={assetAcquisitionDate} onChange={e=>setAssetAcquisitionDate(e.target.value)} required /></label>
+                    <label>{t("تاريخ بدء الاستخدام", "In-service date")}<input type="date" value={assetServiceDate} onChange={e=>setAssetServiceDate(e.target.value)} required /></label>
+                    <label>{t("تكلفة الاقتناء", "Acquisition cost")}<input type="number" min="0.0001" step="0.0001" value={assetCost} onChange={e=>setAssetCost(e.target.value)} required /></label>
+                    <label>{t("القيمة المتبقية", "Residual value")}<input type="number" min="0" step="0.0001" value={assetResidual} onChange={e=>setAssetResidual(e.target.value)} required /></label>
+                    <label>{t("العمر الإنتاجي (بالأشهر)", "Useful life (months)")}<input type="number" min="1" value={assetLife} onChange={e=>setAssetLife(e.target.value)} required /></label>
+                  </div>
+                  <button className="primary-button" disabled={!selectedEntity || !assetCategories.length || !branches.some(x=>x.legal_entity_id===selectedEntity)}>{t("حفظ الأصل", "Save asset")}</button>
+                </form>
+              )}
+              {can("assets:write") && (
+                <div className="asset-tools">
+                  <form className="category-form" onSubmit={e=>submitAction(e,async()=>{
+                    await request("/api/asset-categories",{method:"POST",body:JSON.stringify({legal_entity_id:selectedEntity,code:categoryCode,name:categoryName,default_useful_life_months:Number(categoryLife)})});
+                    setCategoryCode("");setCategoryName("");await refreshWorkspace();
+                  })}>
+                    <h3>{t("إضافة تصنيف", "Add category")}</h3>
+                    <input aria-label={t("رمز التصنيف","Category code")} placeholder={t("رمز التصنيف","Category code")} value={categoryCode} onChange={e=>setCategoryCode(e.target.value)} required />
+                    <input aria-label={t("اسم التصنيف","Category name")} placeholder={t("اسم التصنيف","Category name")} value={categoryName} onChange={e=>setCategoryName(e.target.value)} required />
+                    <input aria-label={t("العمر الافتراضي بالأشهر","Default useful life months")} type="number" min="1" value={categoryLife} onChange={e=>setCategoryLife(e.target.value)} required />
+                    <button className="secondary-button">{t("حفظ التصنيف","Save category")}</button>
+                  </form>
+                  <form className="import-form" onSubmit={e=>submitAction(e,async()=>{
+                    if(!importFile) throw new Error(t("اختر ملفاً أولاً","Choose a file first"));
+                    const body=new FormData();body.append("legal_entity_id",selectedEntity);body.append("file",importFile);
+                    const result=await request<ImportPreview>("/api/imports/assets/preview",{method:"POST",body});
+                    setImportPreview(result);setImportSummary(null);
+                  })}>
+                    <h3><Upload size={17}/>{t("استيراد افتتاحي من Excel أو CSV","Opening import from Excel or CSV")}</h3>
+                    <input type="file" accept=".csv,.xlsx,.xls" onChange={e=>setImportFile(e.target.files?.[0]??null)} required />
+                    <button className="secondary-button" disabled={!selectedEntity || !importFile}>{t("معاينة والتحقق","Preview and validate")}</button>
+                  </form>
+                </div>
+              )}
+              <form className="asset-search" onSubmit={e=>{e.preventDefault();setAssetPage(1);void runAction(async()=>{const page=await request<{items:Asset[];total:number}>(assetListUrl(selectedEntity, 1));setAssetRows(page.items);setAssetTotal(page.total);});}}>
+                <Search size={18}/><select aria-label={t("الفرع","Branch filter")} value={assetBranchFilter} onChange={e=>setAssetBranchFilter(e.target.value)}><option value="">{t("كل الفروع","All branches")}</option>{branches.filter(x=>x.legal_entity_id===selectedEntity).map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select><select aria-label={t("التصنيف","Category filter")} value={assetCategoryFilter} onChange={e=>setAssetCategoryFilter(e.target.value)}><option value="">{t("كل التصنيفات","All categories")}</option>{assetCategories.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select><select aria-label={t("الحالة","Status filter")} value={assetStatusFilter} onChange={e=>setAssetStatusFilter(e.target.value)}><option value="">{t("كل الحالات","All statuses")}</option><option value="active">active</option><option value="in_storage">in_storage</option><option value="retired">retired</option></select><input value={assetSearch} onChange={e=>setAssetSearch(e.target.value)} placeholder={t("ابحث بالرقم أو الاسم أو الرقم التسلسلي أو التصنيف","Search tag, name, serial or category")}/><button className="secondary-button">{t("بحث","Search")}</button>
+              </form>
+              <div className="asset-table-wrap"><table className="asset-table"><thead><tr><th>{t("رقم الأصل","Asset tag")}</th><th>{t("الاسم","Name")}</th><th>{t("التصنيف","Category")}</th><th>{t("التكلفة","Cost")}</th><th>{t("العمر بالأشهر","Life (months)")}</th><th>{t("الحالة","Status")}</th></tr></thead><tbody>{assetRows.map(x=><tr key={x.id}><td>{x.asset_tag}</td><td>{x.name}</td><td>{x.category_code}</td><td>{x.acquisition_cost}</td><td>{x.useful_life_months}</td><td>{x.status}</td></tr>)}{!assetRows.length&&<tr><td colSpan={6}>{t("لا توجد أصول مطابقة.","No matching assets.")}</td></tr>}</tbody></table></div>
+              <div className="asset-pagination"><span>{t("إجمالي السجلات: ","Total records: ")}{assetTotal}</span><button className="secondary-button" disabled={assetPage<=1} onClick={()=>{const next=assetPage-1;setAssetPage(next);void runAction(async()=>{const p=await request<{items:Asset[];total:number}>(assetListUrl(selectedEntity, next));setAssetRows(p.items);setAssetTotal(p.total);});}}>{t("السابق","Previous")}</button><span>{assetPage}</span><button className="secondary-button" disabled={assetPage*25>=assetTotal} onClick={()=>{const next=assetPage+1;setAssetPage(next);void runAction(async()=>{const p=await request<{items:Asset[];total:number}>(assetListUrl(selectedEntity, next));setAssetRows(p.items);setAssetTotal(p.total);});}}>{t("التالي","Next")}</button></div>
+              {importPreview && <div className="import-preview"><h3>{t("نتيجة المعاينة","Import preview")} · {importPreview.total_rows}</h3><p>{t("مقبول: ","Accepted: ")}{importPreview.accepted_rows} · {t("مرفوض: ","Rejected: ")}{importPreview.rejected_rows}</p><div className="import-errors">{importPreview.rows.filter(x=>x.status==="rejected").slice(0,10).map(x=><p key={x.row_number}>{t("السطر ","Row ")}{x.row_number}: {x.errors.join("، ")}</p>)}</div><button className="primary-button" disabled={!importPreview.accepted_rows} onClick={()=>void runAction(async()=>{const summary=await request<{created_count:number;skipped_count:number;rejected_count:number}>("/api/imports/assets/"+importPreview.batch_id+"/confirm",{method:"POST"});setImportSummary(summary);setImportPreview(null);await refreshWorkspace();})}>{t("اعتماد السجلات المقبولة","Confirm accepted rows")}</button></div>}
+              {importSummary&&<p className="success">{t("تم الاستيراد: ","Imported: ")}{importSummary.created_count} · {t("متجاوز: ","Skipped: ")}{importSummary.skipped_count} · {t("مرفوض: ","Rejected: ")}{importSummary.rejected_count}</p>}
+            </section>
+          )}
 
           <div className="data-grid">
             <section className="data-card"><h2>{t("الكيانات القانونية", "Legal entities")}</h2>{entities.length ? entities.map(x => <div className="data-row" key={x.id}><b>{x.code}</b><span>{x.name}</span><small>{x.functional_currency}</small></div>) : <p>{t("لا توجد كيانات متاحة.", "No entities available.")}</p>}</section>
