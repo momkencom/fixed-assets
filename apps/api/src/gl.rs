@@ -1244,77 +1244,6 @@ mod database_tests {
         assert_eq!(preview.batch.total_debit, Decimal::from(100));
         assert_eq!(preview.batch.total_credit, Decimal::from(100));
         assert_eq!(preview.lines.len(), 2);
-        // A reversal must not be journaled from an original batch that is only previewed.
-        let pending_event:Uuid=sqlx::query_scalar("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by) VALUES($1,$2,'capitalization',$3,'2025-03-01','draft','GL-CAP-PENDING','Pending capitalization',50,'{}','{}',$4) RETURNING id")
-            .bind(entity).bind(asset).bind(period).bind(user).fetch_one(&state.pool).await.unwrap();
-        sqlx::query("INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,1100,50,1150,0,0,0,0,0,'{}')")
-            .bind(pending_event).bind(entity).bind(asset).bind(book).execute(&state.pool).await.unwrap();
-        sqlx::query("UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1")
-            .bind(pending_event).bind(user).execute(&state.pool).await.unwrap();
-        let pending_original = preview_journal(
-            State(state.clone()),
-            headers.clone(),
-            Json(JournalPreviewInput {
-                source_type: "lifecycle_event".into(),
-                source_id: pending_event,
-                accounting_book_id: Some(book),
-                idempotency_key: "GL-PENDING-ORIGINAL".into(),
-            }),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(pending_original.batch.status, "previewed");
-
-        let reversal_event:Uuid=sqlx::query_scalar("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,reversal_of,before_snapshot,after_snapshot,created_by) VALUES($1,$2,'reversal',$3,'2025-04-01','draft','GL-REVERSAL-PENDING','Reverse pending capitalization',$4,'{}','{}',$5) RETURNING id")
-            .bind(entity).bind(asset).bind(period).bind(pending_event).bind(user).fetch_one(&state.pool).await.unwrap();
-        sqlx::query("INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,1150,-50,1100,0,0,0,0,0,'{}')")
-            .bind(reversal_event).bind(entity).bind(asset).bind(book).execute(&state.pool).await.unwrap();
-        sqlx::query("UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1")
-            .bind(reversal_event).bind(user).execute(&state.pool).await.unwrap();
-        let rejected_reversal = preview_journal(
-            State(state.clone()),
-            headers.clone(),
-            Json(JournalPreviewInput {
-                source_type: "lifecycle_event".into(),
-                source_id: reversal_event,
-                accounting_book_id: Some(book),
-                idempotency_key: "GL-REVERSAL-BLOCKED".into(),
-            }),
-        )
-        .await;
-        assert!(rejected_reversal.is_err());
-
-        // Once the original journal is exported, its reversal can be previewed.
-        export_journal(
-            State(state.clone()),
-            headers.clone(),
-            Path(pending_original.batch.id),
-        )
-        .await
-        .unwrap();
-        let accepted_reversal = preview_journal(
-            State(state.clone()),
-            headers.clone(),
-            Json(JournalPreviewInput {
-                source_type: "lifecycle_event".into(),
-                source_id: reversal_event,
-                accounting_book_id: Some(book),
-                idempotency_key: "GL-REVERSAL-EXPORTED".into(),
-            }),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(
-            accepted_reversal.batch.total_debit,
-            pending_original.batch.total_credit
-        );
-        assert_eq!(
-            accepted_reversal.batch.total_credit,
-            pending_original.batch.total_debit
-        );
-
         let replay = preview_journal(
             State(state.clone()),
             headers.clone(),
@@ -1451,6 +1380,77 @@ mod database_tests {
         assert_eq!(reconcile.run.unmatched_count, 3);
         assert_eq!(reconcile.lines.len(), 4);
         assert_eq!(reconcile.run.total_difference, Decimal::from(40));
+
+        // A reversal must not be journaled from an original batch that is only previewed.
+        let pending_event:Uuid=sqlx::query_scalar("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by) VALUES($1,$2,'capitalization',$3,'2025-03-01','draft','GL-CAP-PENDING','Pending capitalization',50,'{}','{}',$4) RETURNING id")
+            .bind(entity).bind(asset).bind(period).bind(user).fetch_one(&state.pool).await.unwrap();
+        sqlx::query("INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,1100,50,1150,0,0,0,0,0,'{}')")
+            .bind(pending_event).bind(entity).bind(asset).bind(book).execute(&state.pool).await.unwrap();
+        sqlx::query("UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1")
+            .bind(pending_event).bind(user).execute(&state.pool).await.unwrap();
+        let pending_original = preview_journal(
+            State(state.clone()),
+            headers.clone(),
+            Json(JournalPreviewInput {
+                source_type: "lifecycle_event".into(),
+                source_id: pending_event,
+                accounting_book_id: Some(book),
+                idempotency_key: "GL-PENDING-ORIGINAL".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(pending_original.batch.status, "previewed");
+
+        let reversal_event:Uuid=sqlx::query_scalar("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,reversal_of,before_snapshot,after_snapshot,created_by) VALUES($1,$2,'reversal',$3,'2025-04-01','draft','GL-REVERSAL-PENDING','Reverse pending capitalization',$4,'{}','{}',$5) RETURNING id")
+            .bind(entity).bind(asset).bind(period).bind(pending_event).bind(user).fetch_one(&state.pool).await.unwrap();
+        sqlx::query("INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,1150,-50,1100,0,0,0,0,0,'{}')")
+            .bind(reversal_event).bind(entity).bind(asset).bind(book).execute(&state.pool).await.unwrap();
+        sqlx::query("UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1")
+            .bind(reversal_event).bind(user).execute(&state.pool).await.unwrap();
+        let rejected_reversal = preview_journal(
+            State(state.clone()),
+            headers.clone(),
+            Json(JournalPreviewInput {
+                source_type: "lifecycle_event".into(),
+                source_id: reversal_event,
+                accounting_book_id: Some(book),
+                idempotency_key: "GL-REVERSAL-BLOCKED".into(),
+            }),
+        )
+        .await;
+        assert!(rejected_reversal.is_err());
+
+        // Once the original journal is exported, its reversal can be previewed.
+        export_journal(
+            State(state.clone()),
+            headers.clone(),
+            Path(pending_original.batch.id),
+        )
+        .await
+        .unwrap();
+        let accepted_reversal = preview_journal(
+            State(state.clone()),
+            headers.clone(),
+            Json(JournalPreviewInput {
+                source_type: "lifecycle_event".into(),
+                source_id: reversal_event,
+                accounting_book_id: Some(book),
+                idempotency_key: "GL-REVERSAL-EXPORTED".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            accepted_reversal.batch.total_debit,
+            pending_original.batch.total_credit
+        );
+        assert_eq!(
+            accepted_reversal.batch.total_credit,
+            pending_original.batch.total_debit
+        );
 
         let report = run_report(
             State(state.clone()),
