@@ -371,3 +371,116 @@ mod tests {
         assert_eq!(rows[1].len(), 1);
     }
 }
+
+
+#[cfg(test)]
+mod import_workflow_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        extract::{FromRequest, Path},
+        http::{header, HeaderMap, Request},
+    };
+    use chrono::Utc;
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+
+    async fn setup(pool: PgPool) -> (AppState, HeaderMap, Uuid, Uuid) {
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES('import_workflow_actor','unused') RETURNING id",
+        )
+        .fetch_one(&pool).await.unwrap();
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user).bind(role).execute(&pool).await.unwrap();
+        let entity: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES('IMPT','Import Entity') RETURNING id",
+        ).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(user).bind(entity).execute(&pool).await.unwrap();
+        let branch: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        ).bind(entity).fetch_one(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'IT','IT Equipment',48)",
+        ).bind(entity).execute(&pool).await.unwrap();
+
+        let token = "import-workflow-session";
+        let hash = Sha256::digest(token.as_bytes()).iter()
+            .map(|b| format!("{b:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(user).bind(hash).bind(Utc::now() + chrono::Duration::hours(1))
+            .execute(&pool).await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, format!("momken_session={token}").parse().unwrap());
+        headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+        (AppState { pool, cookie_secure: false, web_origin: "https://app.example".into() }, headers, entity, branch)
+    }
+
+    async fn multipart(
+        state: &AppState,
+        entity: Uuid,
+        csv: &str,
+    ) -> Multipart {
+        let boundary = "fixed-assets-import-test-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"legal_entity_id\"\r\n\r\n{entity}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"opening.csv\"\r\nContent-Type: text/csv\r\n\r\n{csv}\r\n--{boundary}--\r\n"
+        );
+        let request = Request::builder()
+            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(body)).unwrap();
+        <Multipart as FromRequest<AppState>>::from_request(request, state).await.unwrap()
+    }
+
+    const HEADER: &str = "asset_tag,name,category_code,branch_code,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,serial_number\n";
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn preview_confirm_and_retry_are_transactional_and_idempotent(pool: PgPool) {
+        let (state, headers, entity, _branch) = setup(pool).await;
+        let csv = format!(
+            "{HEADER}FA-IMPORT-1,Generator,IT,HQ,2025-01-01,2025-01-02,1200.1250,100.1250,48,SERIAL-1\nFA-BAD,Invalid,IT,HQ,2025-01-01,2025-01-02,not-a-number,0,48,SERIAL-2\n"
+        );
+        let form = multipart(&state, entity, &csv).await;
+        let preview = preview_assets(State(state.clone()), headers.clone(), form).await.unwrap().0;
+        assert_eq!(preview.total_rows, 2);
+        assert_eq!(preview.accepted_rows, 1);
+        assert_eq!(preview.rejected_rows, 1);
+
+        let first = confirm_assets(
+            State(state.clone()), headers.clone(), Path(preview.batch_id),
+        ).await.unwrap().0;
+        assert_eq!(first.status, "completed");
+        assert_eq!(first.created_count, 1);
+        assert_eq!(first.skipped_count, 0);
+        assert_eq!(first.rejected_count, 1);
+
+        let retry = confirm_assets(
+            State(state.clone()), headers.clone(), Path(preview.batch_id),
+        ).await.unwrap().0;
+        assert_eq!(retry.created_count, first.created_count);
+        assert_eq!(retry.skipped_count, first.skipped_count);
+        assert_eq!(retry.rejected_count, first.rejected_count);
+
+        let assets: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM assets WHERE legal_entity_id=$1 AND asset_tag='FA-IMPORT-1'",
+        ).bind(entity).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(assets, 1);
+        let row_statuses: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM asset_import_rows WHERE batch_id=$1 ORDER BY row_number",
+        ).bind(preview.batch_id).fetch_all(&state.pool).await.unwrap();
+        assert_eq!(row_statuses, vec!["created".to_string(), "rejected".to_string()]);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn preview_rejects_an_entity_outside_the_actors_scope(pool: PgPool) {
+        let (state, headers, _entity, _branch) = setup(pool.clone()).await;
+        let foreign_entity: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES('FOREIGN','Foreign Entity') RETURNING id",
+        ).fetch_one(&pool).await.unwrap();
+        let form = multipart(&state, foreign_entity, &format!("{HEADER}FA-X,Other,IT,HQ,2025-01-01,2025-01-02,100,0,12,\n")).await;
+        let result = preview_assets(State(state), headers, form).await;
+        assert!(matches!(result, Err(ApiError::Forbidden)));
+    }
+}
