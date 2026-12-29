@@ -7,10 +7,10 @@ An independent enterprise fixed-asset management platform focused on controlled 
 - [x] Product and architecture specifications.
 - [ ] Issue #2 foundation implementation in review: Rust API, PostgreSQL schema, Argon2id authentication, hashed sessions, RBAC, entity-scoped organization access and Arabic-first React administration shell.
 - [ ] Asset register and opening imports (#3).
-- [ ] Accounting books and depreciation engine (#4).
+- [x] Accounting books and depreciation engine (#4, in review).
 - [ ] Asset lifecycle backend implementation (#5, in review).
-- [ ] Custody and physical inventory backend implementation (#6, in review).
-- [ ] GL, audit reporting and reconciliation (#7).
+- [x] Custody and physical inventory backend implementation (#6, in review).
+- [x] GL, audit reporting and reconciliation (#7, in review).
 
 ## Technology
 
@@ -58,7 +58,7 @@ API:
 - `POST /api/depreciation/runs/preview` (book, open period and idempotency key)
 - `POST /api/depreciation/runs/{id}/post` (same idempotency key)
 
-This iteration intentionally does not generate general-ledger journals, support declining-balance or units-of-production methods, or claim IFRS/local tax compliance. Policy interpretation and book setup require accountant approval. Depreciation run posting records the approved calculation snapshot; journal integration is Issue #7.
+This iteration does not support declining-balance or units-of-production methods, or claim IFRS/local tax compliance. Policy interpretation and book setup require accountant approval. Depreciation run posting records the approved calculation snapshot; balanced journal generation and export are implemented in Issue #7.
 
 ## Security and readiness
 
@@ -107,7 +107,7 @@ API:
 
 Retirement depreciation cutoff follows the book's convention: `full_month` includes the retirement month, `next_month` stops in the retirement month, and `daily_prorata` accrues through the effective retirement date. Reversed retirement events no longer impose a cutoff.
 
-Lifecycle book entries are an immutable per-book subledger. Depreciation previews incorporate effective-dated capitalization, cost adjustments, partial disposals and reversals without rewriting opening balances or posted depreciation snapshots. General-ledger journal generation/export remains Issue #7.
+Lifecycle book entries are an immutable per-book subledger. Depreciation previews incorporate effective-dated capitalization, cost adjustments, partial disposals and reversals without rewriting opening balances or posted depreciation snapshots. General-ledger journal generation/export is implemented in Issue #7.
 
 
 ## Custody and physical inventory (Issue #6)
