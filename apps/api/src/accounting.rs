@@ -168,6 +168,14 @@ struct CalcInput {
     pub retirement_date: Option<NaiveDate>,
     pub convention: String,
     pub rounding_scale: i16,
+    pub posted_accumulated: Decimal,
+    pub last_posted_end: Option<NaiveDate>,
+}
+#[derive(Clone, Debug, FromRow)]
+struct LifecycleAdjustment {
+    effective_date: NaiveDate,
+    cost_delta: Decimal,
+    accumulated_depreciation_delta: Decimal,
 }
 fn month_start(d: NaiveDate) -> NaiveDate {
     NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap()
@@ -248,6 +256,98 @@ fn schedule(c: &CalcInput) -> Vec<ScheduleLine> {
     }
     out
 }
+fn prospective_schedule(
+    c: &CalcInput,
+    period_start: NaiveDate,
+    period_end: NaiveDate,
+    mut cost: Decimal,
+    mut accumulated: Decimal,
+    adjustments: &[LifecycleAdjustment],
+) -> Vec<ScheduleLine> {
+    let useful_life_end = c
+        .in_service_date
+        .checked_add_months(chrono::Months::new(c.useful_life_months as u32))
+        .unwrap();
+    let period_end_exclusive = period_end.succ_opt().unwrap_or(period_end);
+    let mut cursor = if c.convention == "next_month" {
+        add_month(month_start(c.in_service_date), 1).max(period_start)
+    } else if c.convention == "daily_prorata" {
+        c.in_service_date.max(period_start)
+    } else {
+        month_start(c.in_service_date).max(period_start)
+    };
+    let mut adjustment_index = 0usize;
+    while adjustment_index < adjustments.len()
+        && adjustments[adjustment_index].effective_date < cursor
+    {
+        cost += adjustments[adjustment_index].cost_delta;
+        accumulated += adjustments[adjustment_index].accumulated_depreciation_delta;
+        adjustment_index += 1;
+    }
+    let mut output = Vec::new();
+    let mut month = month_start(period_start);
+    while month < period_end_exclusive && month < useful_life_end {
+        let next_month = add_month(month, 1);
+        let month_start_date = month.max(period_start).max(cursor);
+        let month_end_date = next_month.min(period_end_exclusive).min(useful_life_end);
+        if month_start_date >= month_end_date {
+            month = next_month;
+            continue;
+        }
+        let days_in_month = Decimal::from((next_month - month).num_days());
+        let mut day_cursor = month_start_date;
+        let mut month_depreciation = Decimal::ZERO;
+        while adjustment_index < adjustments.len()
+            && adjustments[adjustment_index].effective_date < month_end_date
+        {
+            let adjustment = &adjustments[adjustment_index];
+            let event_date = adjustment.effective_date.max(day_cursor);
+            if event_date > day_cursor {
+                let remaining_months = ((useful_life_end.year() - month.year()) * 12
+                    + useful_life_end.month() as i32 - month.month() as i32)
+                    .max(1);
+                let remaining_basis = (cost - c.residual_value - accumulated).max(Decimal::ZERO);
+                let monthly = (remaining_basis / Decimal::from(remaining_months))
+                    .round_dp(c.rounding_scale as u32);
+                let days = Decimal::from((event_date - day_cursor).num_days());
+                let amount = (monthly * days / days_in_month)
+                    .round_dp(c.rounding_scale as u32)
+                    .min(remaining_basis);
+                accumulated += amount;
+                month_depreciation += amount;
+            }
+            cost += adjustment.cost_delta;
+            accumulated = (accumulated + adjustment.accumulated_depreciation_delta)
+                .max(Decimal::ZERO);
+            day_cursor = event_date;
+            adjustment_index += 1;
+        }
+        if day_cursor < month_end_date {
+            let remaining_months = ((useful_life_end.year() - month.year()) * 12
+                + useful_life_end.month() as i32 - month.month() as i32)
+                .max(1);
+            let remaining_basis = (cost - c.residual_value - accumulated).max(Decimal::ZERO);
+            let monthly = (remaining_basis / Decimal::from(remaining_months))
+                .round_dp(c.rounding_scale as u32);
+            let days = Decimal::from((month_end_date - day_cursor).num_days());
+            let amount = (monthly * days / days_in_month)
+                .round_dp(c.rounding_scale as u32)
+                .min(remaining_basis);
+            accumulated += amount;
+            month_depreciation += amount;
+        }
+        output.push(ScheduleLine {
+            period_start: month,
+            depreciation: month_depreciation,
+            accumulated,
+            net_book_value: cost - accumulated,
+        });
+        cursor = month_end_date;
+        month = next_month;
+    }
+    output
+}
+
 #[derive(Deserialize)]
 pub struct PreviewInput {
     pub accounting_book_id: Uuid,
@@ -288,27 +388,28 @@ pub async fn preview_run(
         .await?;
     let scope=sqlx::query_as::<_,(Uuid,String,NaiveDate,NaiveDate)>("SELECT b.legal_entity_id,b.currency,p.starts_on,p.ends_on FROM accounting_books b JOIN accounting_periods p ON p.id=$2 AND p.legal_entity_id=b.legal_entity_id JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND ue.user_id=$3 AND b.is_active AND p.status='open'").bind(i.accounting_book_id).bind(i.accounting_period_id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     if let Some((id,status))=sqlx::query_as::<_,(Uuid,String)>("SELECT id,status FROM depreciation_runs WHERE legal_entity_id=$1 AND accounting_book_id=$2 AND accounting_period_id=$3 AND idempotency_key=$4").bind(scope.0).bind(i.accounting_book_id).bind(i.accounting_period_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {let out=load_preview(&mut tx,id,status,scope.1).await?;tx.commit().await?;return Ok(Json(out));}
-    let inputs=sqlx::query_as::<_,CalcInput>("SELECT ab.asset_id,ab.policy_id,ab.acquisition_cost,ab.residual_value,ab.useful_life_months,ab.in_service_date,(SELECT MIN(e.effective_date) FROM asset_lifecycle_events e WHERE e.asset_id=ab.asset_id AND e.status='posted' AND (e.event_type='retirement' OR (e.event_type='disposal' AND e.disposal_percent=100)) AND NOT EXISTS(SELECT 1 FROM asset_lifecycle_events reversal WHERE reversal.reversal_of=e.id AND reversal.status='posted')) AS retirement_date,dp.convention,dp.rounding_scale FROM asset_book_balances ab JOIN depreciation_policies dp ON dp.id=ab.policy_id JOIN assets a ON a.id=ab.asset_id WHERE ab.accounting_book_id=$1 AND dp.effective_from<=$2 AND (a.status <> 'retired' OR EXISTS(SELECT 1 FROM asset_lifecycle_events e WHERE e.asset_id=a.id AND e.status='posted' AND (e.event_type='retirement' OR (e.event_type='disposal' AND e.disposal_percent=100)) AND NOT EXISTS(SELECT 1 FROM asset_lifecycle_events reversal WHERE reversal.reversal_of=e.id AND reversal.status='posted'))) ORDER BY ab.asset_id").bind(i.accounting_book_id).bind(scope.2).fetch_all(&mut *tx).await?;
+    let inputs=sqlx::query_as::<_,CalcInput>("SELECT ab.asset_id,ab.policy_id,ab.acquisition_cost,ab.residual_value,ab.useful_life_months,ab.in_service_date,(SELECT MIN(e.effective_date) FROM asset_lifecycle_events e WHERE e.asset_id=ab.asset_id AND e.status='posted' AND (e.event_type='retirement' OR (e.event_type='disposal' AND e.disposal_percent=100)) AND NOT EXISTS(SELECT 1 FROM asset_lifecycle_events reversal WHERE reversal.reversal_of=e.id AND reversal.status='posted')) AS retirement_date,dp.convention,dp.rounding_scale,COALESCE((SELECT l.closing_accumulated_depreciation FROM depreciation_run_lines l JOIN depreciation_runs r ON r.id=l.run_id JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE l.asset_id=ab.asset_id AND l.accounting_book_id=ab.accounting_book_id AND r.status='posted' AND p.ends_on < $2 ORDER BY p.ends_on DESC LIMIT 1),0) AS posted_accumulated,(SELECT MAX(p.ends_on) FROM depreciation_runs r JOIN accounting_periods p ON p.id=r.accounting_period_id JOIN depreciation_run_lines l ON l.run_id=r.id WHERE l.asset_id=ab.asset_id AND l.accounting_book_id=ab.accounting_book_id AND r.status='posted' AND p.ends_on < $2) AS last_posted_end FROM asset_book_balances ab JOIN depreciation_policies dp ON dp.id=ab.policy_id JOIN assets a ON a.id=ab.asset_id WHERE ab.accounting_book_id=$1 AND dp.effective_from<=$2 ORDER BY ab.asset_id").bind(i.accounting_book_id).bind(scope.2).fetch_all(&mut *tx).await?;
     let mut lines = Vec::new();
     let mut total = Decimal::ZERO;
     for c in inputs {
-        let rows = schedule(&c);
-        let selected: Vec<_> = rows
-            .iter()
-            .filter(|x| {
-                x.period_start >= month_start(scope.2) && x.period_start <= month_start(scope.3)
-            })
-            .collect();
-        let amount: Decimal = selected.iter().map(|x| x.depreciation).sum();
+        let last_posted_end = c.last_posted_end.unwrap_or(NaiveDate::MIN);
+        let prior_entries = sqlx::query_as::<_,(Decimal,Decimal)>("SELECT COALESCE(SUM(le.cost_delta),0),COALESCE(SUM(le.accumulated_depreciation_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date < $3 AND e.effective_date > $4")
+            .bind(c.asset_id).bind(i.accounting_book_id).bind(scope.2).bind(last_posted_end)
+            .fetch_one(&mut *tx).await?;
+        let cost_at_start = c.acquisition_cost + prior_entries.0
+            + sqlx::query_scalar::<_,Decimal>("SELECT COALESCE(SUM(le.cost_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date <= $3")
+                .bind(c.asset_id).bind(i.accounting_book_id).bind(last_posted_end)
+                .fetch_one(&mut *tx).await?;
+        let opening = c.posted_accumulated + prior_entries.1;
+        let adjustments = sqlx::query_as::<_,LifecycleAdjustment>("SELECT e.effective_date,le.cost_delta,le.accumulated_depreciation_delta FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date >= $3 AND e.effective_date <= $4 ORDER BY e.effective_date,e.created_at")
+            .bind(c.asset_id).bind(i.accounting_book_id).bind(scope.2).bind(scope.3)
+            .fetch_all(&mut *tx).await?;
+        let rows = prospective_schedule(&c, scope.2, scope.3, cost_at_start, opening, &adjustments);
+        let amount: Decimal = rows.iter().map(|x| x.depreciation).sum();
         if amount > Decimal::ZERO {
-            let opening = rows
-                .iter()
-                .rfind(|x| x.period_start < month_start(scope.2))
-                .map(|x| x.accumulated)
-                .unwrap_or(Decimal::ZERO);
-            let closing = selected.last().map(|x| x.accumulated).unwrap_or(opening);
+            let closing = rows.last().map(|x| x.accumulated).unwrap_or(opening);
             total += amount;
-            let snapshot = json!({"asset_id":c.asset_id,"policy_id":c.policy_id,"basis":(c.acquisition_cost-c.residual_value).to_string(),"convention":c.convention,"rounding_scale":c.rounding_scale,"retirement_date":c.retirement_date,"opening_accumulated":opening.to_string(),"closing_accumulated":closing.to_string(),"schedule":selected.iter().map(|x|json!({"period_start":x.period_start,"depreciation":x.depreciation.to_string(),"accumulated":x.accumulated.to_string(),"net_book_value":x.net_book_value.to_string()})).collect::<Vec<_>>()});
+            let snapshot = json!({"asset_id":c.asset_id,"policy_id":c.policy_id,"basis":(cost_at_start-c.residual_value-opening).to_string(),"convention":c.convention,"rounding_scale":c.rounding_scale,"retirement_date":c.retirement_date,"opening_accumulated":opening.to_string(),"closing_accumulated":closing.to_string(),"lifecycle_adjustments":adjustments.iter().map(|event|json!({"effective_date":event.effective_date,"cost_delta":event.cost_delta.to_string(),"accumulated_depreciation_delta":event.accumulated_depreciation_delta.to_string()})).collect::<Vec<_>>(),"schedule":rows.iter().map(|x|json!({"period_start":x.period_start,"depreciation":x.depreciation.to_string(),"accumulated":x.accumulated.to_string(),"net_book_value":x.net_book_value.to_string()})).collect::<Vec<_>>()});
             lines.push((c.asset_id, c.policy_id, amount, opening, closing, snapshot));
         }
     }
@@ -398,6 +499,8 @@ mod tests {
             retirement_date: None,
             convention: convention.into(),
             rounding_scale: 2,
+            posted_accumulated: Decimal::ZERO,
+            last_posted_end: None,
         }
     }
     #[test]
@@ -467,6 +570,8 @@ mod daily_tests {
             retirement_date: None,
             convention: "daily_prorata".into(),
             rounding_scale: 2,
+            posted_accumulated: Decimal::ZERO,
+            last_posted_end: None,
         };
         let rows = schedule(&c);
         let sum: Decimal = rows.iter().map(|x| x.depreciation).sum();
@@ -494,6 +599,8 @@ mod retirement_tests {
             retirement_date: Some(retirement_date),
             convention: convention.into(),
             rounding_scale: 2,
+            posted_accumulated: Decimal::ZERO,
+            last_posted_end: None,
         }
     }
 
