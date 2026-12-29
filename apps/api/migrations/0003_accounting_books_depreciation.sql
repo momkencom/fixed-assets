@@ -134,7 +134,7 @@ BEFORE UPDATE OR DELETE ON depreciation_runs
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_run_mutation();
 
 CREATE FUNCTION prevent_posted_depreciation_line_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $
+LANGUAGE plpgsql AS $fn$
 DECLARE parent_status VARCHAR(16);
 BEGIN
   IF TG_OP IN ('UPDATE', 'DELETE') THEN
@@ -160,7 +160,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$;
+$fn$;
 CREATE TRIGGER depreciation_run_lines_immutable_after_post
 BEFORE INSERT OR UPDATE OR DELETE ON depreciation_run_lines
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_line_mutation();
