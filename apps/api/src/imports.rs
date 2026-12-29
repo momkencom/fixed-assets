@@ -539,6 +539,90 @@ mod import_workflow_tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
+    async fn preview_rejects_existing_asset_tag_and_serial_number_conflicts(pool: PgPool) {
+        let (state, headers, entity, branch) = setup(pool.clone()).await;
+        let category: Uuid = sqlx::query_scalar(
+            "SELECT id FROM asset_categories WHERE legal_entity_id=$1 AND code='IT'",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let user: Uuid = sqlx::query_scalar(
+            "SELECT id FROM users WHERE username='import_workflow_actor'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,serial_number,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'EXISTING-TAG','Existing','EXISTING-SERIAL','2025-01-01','2025-01-01',100,0,12,$4)")
+            .bind(entity)
+            .bind(category)
+            .bind(branch)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let csv = format!(
+            "{HEADER}EXISTING-TAG,Duplicate tag,IT,HQ,2025-01-01,2025-01-02,100,0,12,NEW-SERIAL\nNEW-TAG,Duplicate serial,IT,HQ,2025-01-01,2025-01-02,100,0,12,EXISTING-SERIAL\n"
+        );
+        let form = multipart(&state, entity, &csv).await;
+        let preview = preview_assets(State(state), headers, form)
+            .await
+            .unwrap()
+            .0;
+
+        assert_eq!(preview.accepted_rows, 0);
+        assert_eq!(preview.rejected_rows, 2);
+        assert!(preview.rows.iter().all(|row| row.errors.iter().any(|error| {
+            error == "asset_tag or serial_number already exists"
+        })));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn concurrent_confirmation_is_serialized_and_idempotent(pool: PgPool) {
+        let (state, headers, entity, _branch) = setup(pool).await;
+        let csv = format!(
+            "{HEADER}FA-CONCURRENT-1,Generator,IT,HQ,2025-01-01,2025-01-02,1200,100,48,SERIAL-CONCURRENT-1\n"
+        );
+        let form = multipart(&state, entity, &csv).await;
+        let preview = preview_assets(State(state.clone()), headers.clone(), form)
+            .await
+            .unwrap()
+            .0;
+
+        let (first, second) = tokio::join!(
+            confirm_assets(
+                State(state.clone()),
+                headers.clone(),
+                Path(preview.batch_id),
+            ),
+            confirm_assets(
+                State(state.clone()),
+                headers.clone(),
+                Path(preview.batch_id),
+            )
+        );
+        let first = first.unwrap().0;
+        let second = second.unwrap().0;
+        assert_eq!(first.status, "completed");
+        assert_eq!(second.status, "completed");
+        assert_eq!(first.created_count, 1);
+        assert_eq!(second.created_count, 1);
+        assert_eq!(first.skipped_count, 0);
+        assert_eq!(second.skipped_count, 0);
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM assets WHERE legal_entity_id=$1 AND asset_tag='FA-CONCURRENT-1'",
+        )
+        .bind(entity)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
     async fn preview_rejects_an_entity_outside_the_actors_scope(pool: PgPool) {
         let (state, headers, _entity, _branch) = setup(pool.clone()).await;
         let foreign_entity: Uuid = sqlx::query_scalar(
