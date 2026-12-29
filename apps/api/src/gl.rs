@@ -1362,9 +1362,18 @@ mod database_tests {
         .unwrap()
         .0;
         assert_eq!(report.len(), 1);
-        assert_eq!(Decimal::from_str(report[0]["opening_cost"].as_str().unwrap()).unwrap(), Decimal::from(1000));
-        assert_eq!(Decimal::from_str(report[0]["period_change"].as_str().unwrap()).unwrap(), Decimal::from(100));
-        assert_eq!(Decimal::from_str(report[0]["closing_cost"].as_str().unwrap()).unwrap(), Decimal::from(1100));
+        assert_eq!(
+            Decimal::from_str(report[0]["opening_cost"].as_str().unwrap()).unwrap(),
+            Decimal::from(1000)
+        );
+        assert_eq!(
+            Decimal::from_str(report[0]["period_change"].as_str().unwrap()).unwrap(),
+            Decimal::from(100)
+        );
+        assert_eq!(
+            Decimal::from_str(report[0]["closing_cost"].as_str().unwrap()).unwrap(),
+            Decimal::from(1100)
+        );
 
         let audit = list_audit_events(
             State(state.clone()),
