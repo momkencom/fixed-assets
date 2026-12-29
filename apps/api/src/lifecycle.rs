@@ -384,6 +384,18 @@ pub async fn post_event(
             "accounting period is closed or does not contain the effective date".into(),
         ));
     }
+    let affects_posted_depreciation: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM asset_book_balances ab JOIN depreciation_run_lines l ON l.asset_id=ab.asset_id AND l.accounting_book_id=ab.accounting_book_id JOIN depreciation_runs r ON r.id=l.run_id AND r.status='posted' JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE ab.asset_id=$1 AND p.ends_on >= $2)",
+    )
+    .bind(asset_id)
+    .bind(effective_date)
+    .fetch_one(&mut *tx)
+    .await?;
+    if affects_posted_depreciation {
+        return Err(ApiError::Validation(
+            "lifecycle events cannot be posted retroactively into a period with posted depreciation; use the current open period".into(),
+        ));
+    }
     let asset = sqlx::query("SELECT branch_id,location_id,status FROM assets WHERE id=$1 AND legal_entity_id=$2 FOR UPDATE")
         .bind(asset_id).bind(entity).fetch_one(&mut *tx).await?;
     let current_branch: Uuid = asset.get("branch_id");
