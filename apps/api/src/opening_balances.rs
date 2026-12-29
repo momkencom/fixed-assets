@@ -1,12 +1,49 @@
 //! Opening-balance reconciliation policy and validation.
 //!
-//! The approved v1 policy is documented in docs/adr/0002-proposed-fixed-asset-posting-matrix.md.
+//! Approved v1 policy: ADR-0001 and ADR-0002.
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use crate::error::ApiError;
+
+/// Deterministic v1 account normalization: debit-positive net = debit - credit.
+pub fn debit_positive_net(debit: Decimal, credit: Decimal) -> Result<Decimal, ApiError> {
+    validate_source_balance(debit, credit)?;
+    Ok(debit - credit)
+}
+
+/// Source debit and credit columns are non-negative and mutually exclusive.
+pub fn validate_source_balance(debit: Decimal, credit: Decimal) -> Result<(), ApiError> {
+    if debit < Decimal::ZERO || credit < Decimal::ZERO || (debit > Decimal::ZERO && credit > Decimal::ZERO) {
+        return Err(ApiError::Validation(
+            "source debit and credit balances must be non-negative and only one side may be positive".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// v1 closing imports must be dated exactly on the accounting period end.
+pub fn validate_closing_date(closing_date: NaiveDate, period_end: NaiveDate) -> Result<(), ApiError> {
+    if closing_date != period_end {
+        return Err(ApiError::Validation(
+            "closing_date must equal the selected accounting period end".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Evidence strength is ordered from strongest to weakest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EvidenceTier {
+    OtherSupportingEvidence,
+    FixedAssetRegister,
+    ApprovedOpeningSchedule,
+    SignedAuditedTrialBalance,
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
-    use rust_decimal::Decimal;
     use std::str::FromStr;
 
     #[test]
