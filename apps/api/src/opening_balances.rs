@@ -399,7 +399,6 @@ async fn load_opening_balance_view(
     })
 }
 
-
 #[derive(Debug, Deserialize)]
 pub struct OpeningEvidenceConflictInput {
     pub account_id: Uuid,
@@ -449,9 +448,14 @@ async fn load_opening_evidence_conflict(
         candidate_evidence_tier: row.get("candidate_evidence_tier"),
         candidate_source_reference: row.get("candidate_source_reference"),
         candidate_evidence_reference: row.get("candidate_evidence_reference"),
-        candidate_payload_sha256: row.get::<String, _>("candidate_payload_sha256").trim().into(),
+        candidate_payload_sha256: row
+            .get::<String, _>("candidate_payload_sha256")
+            .trim()
+            .into(),
         candidate_debit_balance: row.get::<Decimal, _>("candidate_debit_balance").to_string(),
-        candidate_credit_balance: row.get::<Decimal, _>("candidate_credit_balance").to_string(),
+        candidate_credit_balance: row
+            .get::<Decimal, _>("candidate_credit_balance")
+            .to_string(),
         status: row.get("status"),
         resolution: row.get("resolution"),
         resolution_note: row.get("resolution_note"),
@@ -472,7 +476,9 @@ pub async fn create_opening_balance_evidence_conflict(
         || input.candidate_evidence_reference.trim().is_empty()
         || input.candidate_evidence_reference.len() > 500
     {
-        return Err(ApiError::Validation("alternative evidence tier and source references are required".into()));
+        return Err(ApiError::Validation(
+            "alternative evidence tier and source references are required".into(),
+        ));
     }
     let debit = parse_opening_amount(&input.candidate_debit_balance, "candidate_debit_balance")?;
     let credit = parse_opening_amount(&input.candidate_credit_balance, "candidate_credit_balance")?;
@@ -486,7 +492,9 @@ pub async fn create_opening_balance_evidence_conflict(
         "debit": debit.to_string(),
         "credit": credit.to_string()
     }))
-    .map_err(|error| ApiError::Validation(format!("could not serialize alternative evidence: {error}")))?;
+    .map_err(|error| {
+        ApiError::Validation(format!("could not serialize alternative evidence: {error}"))
+    })?;
     let payload_hash = sha256_hex(&payload);
     let mut tx = state.pool.begin().await?;
     let package = sqlx::query(
@@ -498,7 +506,9 @@ pub async fn create_opening_balance_evidence_conflict(
     .ok_or(ApiError::NotFound)?;
     let entity: Uuid = package.get("legal_entity_id");
     if package.get::<String, _>("status") != "pending" {
-        return Err(ApiError::Validation("evidence conflicts can only be recorded against pending opening packages".into()));
+        return Err(ApiError::Validation(
+            "evidence conflicts can only be recorded against pending opening packages".into(),
+        ));
     }
     let entity_access: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)",
@@ -544,7 +554,6 @@ pub async fn create_opening_balance_evidence_conflict(
     Ok(Json(view))
 }
 
-
 pub async fn list_opening_balance_evidence_conflicts(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -552,12 +561,11 @@ pub async fn list_opening_balance_evidence_conflicts(
 ) -> Result<Json<Vec<OpeningEvidenceConflictView>>, ApiError> {
     ensure_origin(&headers, &state.web_origin)?;
     let actor = require_permission(&state, &headers, Some("gl:read")).await?;
-    let entity: Option<Uuid> = sqlx::query_scalar(
-        "SELECT legal_entity_id FROM opening_balance_imports WHERE id=$1",
-    )
-    .bind(import_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let entity: Option<Uuid> =
+        sqlx::query_scalar("SELECT legal_entity_id FROM opening_balance_imports WHERE id=$1")
+            .bind(import_id)
+            .fetch_optional(&state.pool)
+            .await?;
     let entity = entity.ok_or(ApiError::NotFound)?;
     let access: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)",
@@ -592,11 +600,15 @@ pub async fn resolve_opening_balance_evidence_conflict(
 ) -> Result<Json<OpeningEvidenceConflictView>, ApiError> {
     ensure_origin(&headers, &state.web_origin)?;
     let actor = require_permission(&state, &headers, Some("gl:opening_balance:approve")).await?;
-    if !matches!(input.resolution.as_str(), "keep_package_evidence" | "use_candidate_evidence")
-        || input.resolution_note.trim().is_empty()
+    if !matches!(
+        input.resolution.as_str(),
+        "keep_package_evidence" | "use_candidate_evidence"
+    ) || input.resolution_note.trim().is_empty()
         || input.resolution_note.len() > 500
     {
-        return Err(ApiError::Validation("resolution must select package or alternative evidence and include a reason".into()));
+        return Err(ApiError::Validation(
+            "resolution must select package or alternative evidence and include a reason".into(),
+        ));
     }
     let mut tx = state.pool.begin().await?;
     let row = sqlx::query(
@@ -620,7 +632,9 @@ pub async fn resolve_opening_balance_evidence_conflict(
     if row.get::<String, _>("status") != "open"
         || row.get::<String, _>("package_status") != "pending"
     {
-        return Err(ApiError::Validation("only open conflicts on pending packages can be resolved".into()));
+        return Err(ApiError::Validation(
+            "only open conflicts on pending packages can be resolved".into(),
+        ));
     }
     if input.resolution == "use_candidate_evidence" {
         let changed = sqlx::query(
@@ -633,7 +647,9 @@ pub async fn resolve_opening_balance_evidence_conflict(
         .execute(&mut *tx)
         .await?;
         if changed.rows_affected() != 1 {
-            return Err(ApiError::Validation("primary opening balance row is missing for this conflict".into()));
+            return Err(ApiError::Validation(
+                "primary opening balance row is missing for this conflict".into(),
+            ));
         }
     }
     sqlx::query(
@@ -1713,7 +1729,10 @@ mod database_tests {
         .unwrap()
         .0;
         assert_eq!(conflict_history.len(), 1);
-        assert_eq!(conflict_history[0].candidate_evidence_reference, "vault://opening/tb-2024-revision");
+        assert_eq!(
+            conflict_history[0].candidate_evidence_reference,
+            "vault://opening/tb-2024-revision"
+        );
         assert!(approve_opening_balance_import(
             State(state.clone()),
             headers.clone(),
