@@ -179,7 +179,7 @@ FOR EACH ROW EXECUTE FUNCTION prevent_depreciation_policy_mutation();
 
 -- Once a book has posted depreciation for an asset, its historical basis is frozen.
 CREATE FUNCTION prevent_posted_asset_book_balance_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $
+LANGUAGE plpgsql AS $fn$
 BEGIN
   -- On UPDATE, protect both the historical row and its destination. Otherwise
   -- a locked balance could be moved to another asset/book to evade the lock.
@@ -208,7 +208,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$;
+$fn$;
 CREATE TRIGGER asset_book_balances_locked_after_post
 BEFORE UPDATE OR DELETE ON asset_book_balances
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_asset_book_balance_mutation();
