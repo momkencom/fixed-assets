@@ -583,10 +583,17 @@ pub async fn export_journal(
     let count: i32 = totals.get("line_count");
     let active: Option<bool> = totals.get("all_accounts_active");
     let currency_match: Option<bool> = totals.get("currency_match");
-    let stored_debit:Decimal=batch.get("total_debit");
-    let stored_credit:Decimal=batch.get("total_credit");
-    let stored_count:i32=batch.get("line_count");
-    if count == 0 || debit != credit || active != Some(true) || currency_match != Some(true) || debit != stored_debit || credit != stored_credit || count != stored_count {
+    let stored_debit: Decimal = batch.get("total_debit");
+    let stored_credit: Decimal = batch.get("total_credit");
+    let stored_count: i32 = batch.get("line_count");
+    if count == 0
+        || debit != credit
+        || active != Some(true)
+        || currency_match != Some(true)
+        || debit != stored_debit
+        || credit != stored_credit
+        || count != stored_count
+    {
         return Err(ApiError::Validation("journal export blocked: lines, active account mappings and balanced debit/credit totals are required".into()));
     }
     let row=sqlx::query_as::<_,JournalBatch>("UPDATE journal_batches SET status='exported',exported_by=$2,exported_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,currency,status,total_debit,total_credit,line_count,created_at,exported_at").bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
