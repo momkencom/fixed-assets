@@ -1378,10 +1378,11 @@ mod database_tests {
         .0;
         assert_eq!(replay.id, created.id);
 
-        let approved = approve_opening_balance_import(State(state.clone()), headers.clone(), Path(created.id))
-            .await
-            .unwrap()
-            .0;
+        let approved =
+            approve_opening_balance_import(State(state.clone()), headers.clone(), Path(created.id))
+                .await
+                .unwrap()
+                .0;
         assert_eq!(approved.status, "approved");
         assert!(sqlx::query(
             "UPDATE opening_balance_accounts SET debit_balance=101 WHERE import_id=$1",
@@ -1439,14 +1440,14 @@ mod database_tests {
         .await
         .unwrap()
         .0;
-        assert!(sqlx::query(
-            "UPDATE opening_balance_accounts SET import_id=$2 WHERE import_id=$1",
-        )
-        .bind(created.id)
-        .bind(pending.id)
-        .execute(&pool)
-        .await
-        .is_err());
+        assert!(
+            sqlx::query("UPDATE opening_balance_accounts SET import_id=$2 WHERE import_id=$1",)
+                .bind(created.id)
+                .bind(pending.id)
+                .execute(&pool)
+                .await
+                .is_err()
+        );
     }
 }
 
