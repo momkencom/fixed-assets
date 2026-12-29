@@ -1165,7 +1165,7 @@ mod database_tests {
         .await
         .unwrap()
         .0;
-        create_mapping(
+        let _mapping = create_mapping(
             State(state.clone()),
             headers.clone(),
             Json(MappingInput {
