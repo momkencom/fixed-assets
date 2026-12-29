@@ -612,7 +612,11 @@ mod prospective_lifecycle_tests {
         NaiveDate::from_ymd_opt(2025, 3, day).unwrap()
     }
 
-    fn adjustment_on(effective_date: NaiveDate, cost: i64, accumulated: i64) -> LifecycleAdjustment {
+    fn adjustment_on(
+        effective_date: NaiveDate,
+        cost: i64,
+        accumulated: i64,
+    ) -> LifecycleAdjustment {
         LifecycleAdjustment {
             id: Uuid::new_v4(),
             effective_date,
