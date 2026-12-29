@@ -134,23 +134,33 @@ BEFORE UPDATE OR DELETE ON depreciation_runs
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_run_mutation();
 
 CREATE FUNCTION prevent_posted_depreciation_line_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql AS $
 DECLARE parent_status VARCHAR(16);
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    SELECT status INTO parent_status FROM depreciation_runs WHERE id = OLD.run_id;
-  ELSE
-    SELECT status INTO parent_status FROM depreciation_runs WHERE id = NEW.run_id;
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    SELECT status INTO parent_status
+    FROM depreciation_runs
+    WHERE id = OLD.run_id;
+    IF parent_status = 'posted' THEN
+      RAISE EXCEPTION 'lines of posted depreciation runs are immutable';
+    END IF;
   END IF;
-  IF parent_status = 'posted' THEN
-    RAISE EXCEPTION 'lines of posted depreciation runs are immutable';
+
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    SELECT status INTO parent_status
+    FROM depreciation_runs
+    WHERE id = NEW.run_id;
+    IF parent_status = 'posted' THEN
+      RAISE EXCEPTION 'lines of posted depreciation runs are immutable';
+    END IF;
   END IF;
+
   IF TG_OP = 'DELETE' THEN
     RETURN OLD;
   END IF;
   RETURN NEW;
 END;
-$$;
+$;
 CREATE TRIGGER depreciation_run_lines_immutable_after_post
 BEFORE INSERT OR UPDATE OR DELETE ON depreciation_run_lines
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_line_mutation();
