@@ -2187,13 +2187,13 @@ mod reconciliation_tests {
                 lines: vec![
                     ClosingBalanceLineInput {
                         account_id: fixed,
-                        debit_balance: "120".into(),
+                        debit_balance: "70".into(),
                         credit_balance: "0".into(),
                     },
                     ClosingBalanceLineInput {
                         account_id: accum,
                         debit_balance: "0".into(),
-                        credit_balance: "30".into(),
+                        credit_balance: "10".into(),
                     },
                     ClosingBalanceLineInput {
                         account_id: expense,
@@ -2364,6 +2364,7 @@ mod reconciliation_tests {
         .0;
         assert_eq!(asset_report.len(), 1);
         assert_eq!(asset_report[0]["accumulated_depreciation"], "10");
+        assert_eq!(asset_report[0]["cost"], "70");
         assert_eq!(
             asset_report[0]["opening_source_reference"],
             "AUDITED-OPENING-2024"
