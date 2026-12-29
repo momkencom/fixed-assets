@@ -692,6 +692,37 @@ mod prospective_lifecycle_tests {
     }
 
     #[test]
+    fn same_period_reversal_restores_disposed_current_period_accumulation() {
+        let disposal_id = Uuid::new_v4();
+        let disposal = LifecycleAdjustment {
+            id: disposal_id,
+            event_type: "disposal".into(),
+            disposal_percent: Some(Decimal::from(25)),
+            ..adjustment(10, -300, -50)
+        };
+        let reversal = LifecycleAdjustment {
+            event_type: "reversal".into(),
+            reversal_of: Some(disposal_id),
+            ..adjustment(20, 300, 50)
+        };
+        let rows = prospective_schedule(
+            &sample(),
+            date(1),
+            date(31),
+            Decimal::from(1200),
+            Decimal::from(200),
+            &[disposal, reversal],
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].depreciation > Decimal::ZERO);
+        assert!(rows[0].depreciation < Decimal::from(100));
+        assert_eq!(
+            rows[0].accumulated,
+            Decimal::from(200) + rows[0].depreciation
+        );
+    }
+
+    #[test]
     fn posted_accumulated_depreciation_is_used_as_the_opening_balance() {
         let rows = prospective_schedule(
             &sample(),
