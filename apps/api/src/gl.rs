@@ -659,11 +659,25 @@ pub async fn import_gl_balances(
         ));
     }
     if let Some(existing)=sqlx::query("SELECT id,source_reference,accounting_period_id,imported_at FROM gl_balance_imports WHERE legal_entity_id=$1 AND idempotency_key=$2")
-  .bind(i.legal_entity_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await?{
-  if existing.get::<String,_>("source_reference")!=i.source_reference.trim()||existing.get::<Uuid,_>("accounting_period_id")!=i.accounting_period_id{return Err(ApiError::Validation("GL import idempotency key was reused with a different source".into()));}
-  let id:Uuid=existing.get("id");let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM gl_balance_import_lines WHERE import_id=$1").bind(id).fetch_one(&mut *tx).await?;
-  let view=GlBalanceImportView{id,legal_entity_id:i.legal_entity_id,accounting_period_id:i.accounting_period_id,source_reference:i.source_reference.trim().into(),imported_at:existing.get("imported_at"),line_count:count};tx.commit().await?;return Ok(Json(view));
- }
+      .bind(i.legal_entity_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {
+        if existing.get::<String,_>("source_reference")!=i.source_reference.trim() || existing.get::<Uuid,_>("accounting_period_id")!=i.accounting_period_id {
+            return Err(ApiError::Validation("GL import idempotency key was reused with a different source".into()));
+        }
+        let id:Uuid=existing.get("id");
+        let stored=sqlx::query("SELECT account_id,currency,debit_balance,credit_balance FROM gl_balance_import_lines WHERE import_id=$1 ORDER BY account_id").bind(id).fetch_all(&mut *tx).await?;
+        if stored.len()!=i.lines.len(){return Err(ApiError::Validation("GL import idempotency key was reused with a different line set".into()));}
+        for line in &i.lines {
+            let debit=parse_money(&line.debit_balance,"debit_balance")?;
+            let credit=parse_money(&line.credit_balance,"credit_balance")?;
+            let prior=stored.iter().find(|r|r.get::<Uuid,_>("account_id")==line.account_id).ok_or_else(||ApiError::Validation("GL import idempotency key was reused with different accounts".into()))?;
+            if prior.get::<String,_>("currency")!=line.currency.trim() || prior.get::<Decimal,_>("debit_balance")!=debit || prior.get::<Decimal,_>("credit_balance")!=credit {
+                return Err(ApiError::Validation("GL import idempotency key was reused with a different balance payload".into()));
+            }
+        }
+        let count=stored.len() as i64;
+        let view=GlBalanceImportView{id,legal_entity_id:i.legal_entity_id,accounting_period_id:i.accounting_period_id,source_reference:i.source_reference.trim().into(),imported_at:existing.get("imported_at"),line_count:count};
+        tx.commit().await?;return Ok(Json(view));
+    }
     let mut seen = HashMap::new();
     let mut total_debit = Decimal::ZERO;
     let mut total_credit = Decimal::ZERO;
