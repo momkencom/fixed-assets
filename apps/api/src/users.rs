@@ -173,11 +173,11 @@ mod database_tests {
             (hidden_user, entity_b),
         ] {
             sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
-            .bind(user_id)
-            .bind(entity_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+                .bind(user_id)
+                .bind(entity_id)
+                .execute(&pool)
+                .await
+                .unwrap();
         }
 
         let token = Uuid::new_v4().to_string();
