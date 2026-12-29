@@ -1210,3 +1210,152 @@ mod database_tests {
         assert_eq!(approval_actor, user);
     }
 }
+
+
+#[cfg(test)]
+mod reconciliation_tests {
+    use super::*;
+    use axum::http::header;
+    use chrono::Utc;
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn closing_reconciliation_uses_opening_baseline_and_excludes_unmapped_accounts(pool: PgPool) {
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES('opening_reconcile_test','unused') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user).bind(role).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO role_permissions(role_id,permission_id)              SELECT $1,id FROM permissions WHERE name='gl:opening_balance:approve'",
+        )
+        .bind(role).execute(&pool).await.unwrap();
+
+        let entity: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name,functional_currency) VALUES('OR1','Opening Reconcile Entity','YER') RETURNING id",
+        ).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(user).bind(entity).execute(&pool).await.unwrap();
+        let period: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'FY25','2025-01-01','2025-12-31') RETURNING id",
+        ).bind(entity).fetch_one(&pool).await.unwrap();
+        let book: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_books(legal_entity_id,code,name,book_type,currency) VALUES($1,'FIN','Financial','financial','YER') RETURNING id",
+        ).bind(entity).fetch_one(&pool).await.unwrap();
+
+        let fixed: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'1500','Fixed assets','asset',$2) RETURNING id",
+        ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
+        let accum: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'1590','Accumulated depreciation','asset',$2) RETURNING id",
+        ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
+        let expense: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'6100','Depreciation expense','expense',$2) RETURNING id",
+        ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
+        let offset: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'2000','Capitalization offset','liability',$2) RETURNING id",
+        ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
+        let unmapped_debit: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'9990','Unmapped debit','asset',$2) RETURNING id",
+        ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
+        let unmapped_credit: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'9991','Unmapped credit','liability',$2) RETURNING id",
+        ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,fixed_asset_account_id,offset_account_id,effective_from,created_by)              VALUES($1,$2,'capitalization',$3,$4,'2025-01-01',$5)",
+        ).bind(entity).bind(book).bind(fixed).bind(offset).bind(user).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,accumulated_depreciation_account_id,depreciation_expense_account_id,effective_from,created_by)              VALUES($1,$2,'depreciation',$3,$4,'2025-01-01',$5)",
+        ).bind(entity).bind(book).bind(accum).bind(expense).bind(user).execute(&pool).await.unwrap();
+
+        let token = "opening-reconcile-session";
+        let token_hash = Sha256::digest(token.as_bytes())
+            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(user).bind(token_hash).bind(Utc::now() + chrono::Duration::hours(1))
+            .execute(&pool).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, format!("momken_session={token}").parse().unwrap());
+        headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+        let state = AppState {
+            pool: pool.clone(),
+            cookie_secure: false,
+            web_origin: "https://app.example".into(),
+        };
+
+        let opening = create_opening_balance_import(
+            State(state.clone()), headers.clone(),
+            Json(OpeningBalanceImportInput {
+                legal_entity_id: entity,
+                accounting_book_id: book,
+                effective_date: NaiveDate::from_ymd_opt(2024, 12, 31).unwrap(),
+                currency: "YER".into(),
+                evidence_tier: "signed_audited_trial_balance".into(),
+                source_reference: "AUDITED-OPENING-2024".into(),
+                evidence_reference: "vault://opening/2024".into(),
+                idempotency_key: "OPENING-2024".into(),
+                accounts: vec![
+                    OpeningAccountLineInput { account_id: fixed, debit_balance: "100".into(), credit_balance: "0".into() },
+                    OpeningAccountLineInput { account_id: accum, debit_balance: "0".into(), credit_balance: "0".into() },
+                    OpeningAccountLineInput { account_id: expense, debit_balance: "0".into(), credit_balance: "0".into() },
+                    OpeningAccountLineInput { account_id: offset, debit_balance: "0".into(), credit_balance: "100".into() },
+                ],
+                asset_opening_accumulated_depreciation: vec![],
+            }),
+        ).await.unwrap().0;
+        approve_opening_balance_import(State(state.clone()), headers.clone(), Path(opening.id))
+            .await.unwrap();
+
+        let closing = import_closing_trial_balance(
+            State(state.clone()), headers.clone(),
+            Json(ClosingTrialBalanceImportInput {
+                legal_entity_id: entity,
+                accounting_book_id: book,
+                accounting_period_id: period,
+                closing_date: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                currency: "YER".into(),
+                source_reference: "CLOSING-TB-2025".into(),
+                idempotency_key: "CLOSING-2025".into(),
+                lines: vec![
+                    ClosingBalanceLineInput { account_id: fixed, debit_balance: "100".into(), credit_balance: "0".into() },
+                    ClosingBalanceLineInput { account_id: accum, debit_balance: "0".into(), credit_balance: "0".into() },
+                    ClosingBalanceLineInput { account_id: expense, debit_balance: "0".into(), credit_balance: "0".into() },
+                    ClosingBalanceLineInput { account_id: offset, debit_balance: "0".into(), credit_balance: "100".into() },
+                    ClosingBalanceLineInput { account_id: unmapped_debit, debit_balance: "50".into(), credit_balance: "0".into() },
+                    ClosingBalanceLineInput { account_id: unmapped_credit, debit_balance: "0".into(), credit_balance: "50".into() },
+                ],
+            }),
+        ).await.unwrap().0;
+        let request = OpeningAwareReconciliationInput {
+            accounting_book_id: book,
+            accounting_period_id: period,
+            gl_import_id: closing.id,
+        };
+        let first = reconcile_opening_aware(
+            State(state.clone()), headers.clone(), Json(request),
+        ).await.unwrap().0;
+        assert_eq!(first["matched_count"], 4);
+        assert_eq!(first["unmatched_count"], 0);
+        assert_eq!(first["excluded_unmapped_count"], 2);
+        let second = reconcile_opening_aware(
+            State(state.clone()), headers, Json(OpeningAwareReconciliationInput {
+                accounting_book_id: book,
+                accounting_period_id: period,
+                gl_import_id: closing.id,
+            }),
+        ).await.unwrap().0;
+        assert_eq!(first, second);
+        let runs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM opening_aware_reconciliation_runs WHERE gl_import_id=$1",
+        ).bind(closing.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(runs, 1);
+    }
+}
