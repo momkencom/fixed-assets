@@ -186,3 +186,38 @@ FROM roles r
 JOIN permissions p ON p.name = 'gl:opening_balance:approve'
 WHERE r.name IN ('admin', 'financial_controller')
 ON CONFLICT DO NOTHING;
+
+
+-- Idempotent, immutable result container for the opening-aware reconciliation path.
+CREATE TABLE opening_aware_reconciliation_runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  legal_entity_id UUID NOT NULL,
+  accounting_book_id UUID NOT NULL,
+  accounting_period_id UUID NOT NULL,
+  gl_import_id UUID NOT NULL,
+  baseline_effective_date DATE NOT NULL,
+  matched_count INTEGER NOT NULL,
+  unmatched_count INTEGER NOT NULL,
+  excluded_count INTEGER NOT NULL,
+  total_difference NUMERIC(20,4) NOT NULL,
+  result JSONB NOT NULL,
+  created_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (accounting_book_id, legal_entity_id)
+    REFERENCES accounting_books(id, legal_entity_id) ON DELETE RESTRICT,
+  FOREIGN KEY (accounting_period_id, legal_entity_id)
+    REFERENCES accounting_periods(id, legal_entity_id) ON DELETE RESTRICT,
+  FOREIGN KEY (gl_import_id, legal_entity_id, accounting_period_id)
+    REFERENCES gl_balance_imports(id, legal_entity_id, accounting_period_id) ON DELETE RESTRICT,
+  UNIQUE (accounting_book_id, accounting_period_id, gl_import_id)
+);
+
+CREATE FUNCTION prevent_opening_aware_reconciliation_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'opening-aware reconciliation results are immutable';
+END;
+$$;
+CREATE TRIGGER opening_aware_reconciliation_immutable
+  BEFORE UPDATE OR DELETE ON opening_aware_reconciliation_runs
+  FOR EACH ROW EXECUTE FUNCTION prevent_opening_aware_reconciliation_mutation();
