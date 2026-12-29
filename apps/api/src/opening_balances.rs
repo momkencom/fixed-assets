@@ -628,3 +628,181 @@ mod tests {
         assert!(validate_source_balance(Decimal::from(-1), Decimal::ZERO).is_err());
     }
 }
+
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+    use axum::http::header;
+    use chrono::Utc;
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn approved_opening_evidence_is_immutable_and_idempotent(pool: PgPool) {
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES('opening_balance_test','unused') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO role_permissions(role_id,permission_id)              SELECT $1,id FROM permissions WHERE name='gl:opening_balance:approve'",
+        )
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let entity: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name,functional_currency) VALUES('OB1','Opening Entity','YER') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(user)
+            .bind(entity)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let book: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_books(legal_entity_id,code,name,book_type,currency) VALUES($1,'FIN','Financial','financial','YER') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'1500','Fixed assets','asset',$2) RETURNING id",
+        )
+        .bind(entity)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let token = "opening-balance-session";
+        let token_hash = Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(user)
+            .bind(token_hash)
+            .bind(Utc::now() + chrono::Duration::hours(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("momken_session={token}").parse().unwrap(),
+        );
+        headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+        let state = AppState {
+            pool: pool.clone(),
+            cookie_secure: false,
+            web_origin: "https://app.example".into(),
+        };
+        let input = OpeningBalanceImportInput {
+            legal_entity_id: entity,
+            accounting_book_id: book,
+            effective_date: NaiveDate::from_ymd_opt(2024, 12, 31).unwrap(),
+            currency: "YER".into(),
+            evidence_tier: "signed_audited_trial_balance".into(),
+            source_reference: "AUDITED-TB-2024".into(),
+            evidence_reference: "vault://opening/tb-2024".into(),
+            idempotency_key: "OB-2024-BASELINE".into(),
+            accounts: vec![OpeningAccountLineInput {
+                account_id: account,
+                debit_balance: "100.00".into(),
+                credit_balance: "0".into(),
+            }],
+            asset_opening_accumulated_depreciation: vec![],
+        };
+        let created = create_opening_balance_import(
+            State(state.clone()),
+            headers.clone(),
+            Json(input),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(created.status, "pending");
+        assert_eq!(created.account_line_count, 1);
+
+        let replay = create_opening_balance_import(
+            State(state.clone()),
+            headers.clone(),
+            Json(OpeningBalanceImportInput {
+                legal_entity_id: entity,
+                accounting_book_id: book,
+                effective_date: NaiveDate::from_ymd_opt(2024, 12, 31).unwrap(),
+                currency: "YER".into(),
+                evidence_tier: "signed_audited_trial_balance".into(),
+                source_reference: "AUDITED-TB-2024".into(),
+                evidence_reference: "vault://opening/tb-2024".into(),
+                idempotency_key: "OB-2024-BASELINE".into(),
+                accounts: vec![OpeningAccountLineInput {
+                    account_id: account,
+                    debit_balance: "100.00".into(),
+                    credit_balance: "0".into(),
+                }],
+                asset_opening_accumulated_depreciation: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(replay.id, created.id);
+
+        let approved = approve_opening_balance_import(
+            State(state),
+            headers,
+            Path(created.id),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(approved.status, "approved");
+        assert!(sqlx::query(
+            "UPDATE opening_balance_accounts SET debit_balance=101 WHERE import_id=$1",
+        )
+        .bind(created.id)
+        .execute(&pool)
+        .await
+        .is_err());
+        assert!(sqlx::query(
+            "UPDATE opening_balance_imports SET source_reference='tampered' WHERE id=$1",
+        )
+        .bind(created.id)
+        .execute(&pool)
+        .await
+        .is_err());
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE object_type='opening_balance_imports' AND object_id=$1",
+        )
+        .bind(created.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 2);
+        let approval_actor: Uuid = sqlx::query_scalar(
+            "SELECT actor_id FROM audit_events WHERE object_type='opening_balance_imports' AND object_id=$1 AND action='status_changed'",
+        )
+        .bind(created.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(approval_actor, user);
+    }
+}
