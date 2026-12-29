@@ -675,7 +675,7 @@ pub async fn reconcile_opening_aware(
 
     // Resolve the latest active mapping for each event role at the selected closing date.
     let mappings = sqlx::query(
-        "SELECT DISTINCT ON(event_type) event_type,fixed_asset_account_id,accumulated_depreciation_account_id,          depreciation_expense_account_id,offset_account_id,proceeds_account_id,gain_account_id,loss_account_id          FROM asset_gl_mappings WHERE accounting_book_id=$1 AND legal_entity_id=$2 AND is_active AND effective_from<=$3          ORDER BY event_type,effective_from DESC",
+        "SELECT event_type,fixed_asset_account_id,accumulated_depreciation_account_id,          depreciation_expense_account_id,offset_account_id,proceeds_account_id,gain_account_id,loss_account_id          FROM asset_gl_mappings m WHERE accounting_book_id=$1 AND legal_entity_id=$2 AND is_active AND effective_from<=$4          AND (effective_from >= $3 OR effective_from=(SELECT MAX(m2.effective_from) FROM asset_gl_mappings m2          WHERE m2.accounting_book_id=m.accounting_book_id AND m2.event_type=m.event_type          AND m2.is_active AND m2.effective_from<$3))",
     )
     .bind(input.accounting_book_id)
     .bind(entity)
