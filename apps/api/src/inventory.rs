@@ -196,7 +196,19 @@ pub async fn start_campaign(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Campaign>, ApiError> {
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
-    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns c SET status='active',started_at=NOW(),started_by=$2 WHERE c.id=$1 AND c.status='draft' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=c.legal_entity_id AND ue.user_id=$2) RETURNING c.id,c.legal_entity_id,c.code,c.name,c.branch_id,c.location_id,c.category_id,c.status,c.created_at,c.started_at,c.completed_at").bind(id).bind(actor.id).fetch_optional(&s.pool).await?.ok_or(ApiError::Validation("campaign must be a draft within your access".into()))?;
+    let mut tx = s.pool.begin().await?;
+    let campaign = sqlx::query("SELECT legal_entity_id,branch_id,location_id,category_id FROM inventory_campaigns WHERE id=$1 AND status='draft' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=inventory_campaigns.legal_entity_id AND ue.user_id=$2) FOR UPDATE")
+        .bind(id).bind(actor.id).fetch_optional(&mut *tx).await?
+        .ok_or(ApiError::Validation("campaign must be a draft within your access".into()))?;
+    let entity: Uuid = campaign.get("legal_entity_id");
+    let branch: Uuid = campaign.get("branch_id");
+    let location: Option<Uuid> = campaign.get("location_id");
+    let category: Option<Uuid> = campaign.get("category_id");
+    sqlx::query("INSERT INTO inventory_campaign_expected_assets(campaign_id,legal_entity_id,asset_id,expected_branch_id,expected_location_id,expected_custodian_user_id) SELECT $1,a.legal_entity_id,a.id,a.branch_id,a.location_id,(SELECT ce.custodian_user_id FROM asset_custody_events ce WHERE ce.asset_id=a.id AND ce.effective_date<=CURRENT_DATE ORDER BY ce.effective_date DESC,ce.recorded_at DESC LIMIT 1) FROM assets a WHERE a.legal_entity_id=$2 AND a.branch_id=$3 AND ($4::uuid IS NULL OR a.location_id=$4) AND ($5::uuid IS NULL OR a.category_id=$5)")
+        .bind(id).bind(entity).bind(branch).bind(location).bind(category).execute(&mut *tx).await?;
+    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='active',started_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at")
+        .bind(id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
     Ok(Json(row))
 }
 pub async fn get_campaign(
@@ -322,9 +334,7 @@ pub async fn complete_campaign(
     let c=sqlx::query("SELECT * FROM inventory_campaigns WHERE id=$1 AND status='active' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=inventory_campaigns.legal_entity_id AND ue.user_id=$2) FOR UPDATE").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::Validation("only an active campaign within your access can be completed".into()))?;
     let entity: Uuid = c.get("legal_entity_id");
     let branch: Uuid = c.get("branch_id");
-    let location: Option<Uuid> = c.get("location_id");
-    let category: Option<Uuid> = c.get("category_id");
-    let expected=sqlx::query("SELECT a.id,a.branch_id,a.location_id,(SELECT ce.custodian_user_id FROM asset_custody_events ce WHERE ce.asset_id=a.id AND ce.effective_date<=CURRENT_DATE ORDER BY ce.effective_date DESC,ce.recorded_at DESC LIMIT 1) AS custodian FROM assets a WHERE a.legal_entity_id=$1 AND a.branch_id=$2 AND ($3::uuid IS NULL OR a.location_id=$3) AND ($4::uuid IS NULL OR a.category_id=$4)").bind(entity).bind(branch).bind(location).bind(category).fetch_all(&mut *tx).await?;
+    let expected=sqlx::query("SELECT asset_id AS id,expected_branch_id AS branch_id,expected_location_id AS location_id,expected_custodian_user_id AS custodian FROM inventory_campaign_expected_assets WHERE campaign_id=$1 AND legal_entity_id=$2 ORDER BY asset_id").bind(id).bind(entity).fetch_all(&mut *tx).await?;
     let scans=sqlx::query("SELECT asset_id,observed_branch_id,observed_location_id,observed_custodian_user_id FROM inventory_scan_attempts WHERE campaign_id=$1 AND scan_status='captured' AND asset_id IS NOT NULL").bind(id).fetch_all(&mut *tx).await?;
     let mut expected_ids = HashSet::new();
     for a in &expected {
@@ -378,7 +388,7 @@ pub async fn complete_campaign(
             }
         }
     }
-    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='completed',completed_at=NOW(),completed_by=$2 WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at").bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='completed',completed_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at").bind(id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(row))
 }
@@ -433,12 +443,11 @@ pub async fn resolve_discrepancy(
         ));
     }
     let mut tx = s.pool.begin().await?;
-    let exists=sqlx::query("SELECT d.id,d.legal_entity_id FROM inventory_discrepancies d JOIN inventory_campaigns c ON c.id=d.campaign_id JOIN user_legal_entities ue ON ue.legal_entity_id=c.legal_entity_id WHERE d.id=$1 AND d.status='open' AND ue.user_id=$2 FOR UPDATE OF d").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?;
-    let entity: Uuid = exists.ok_or(ApiError::NotFound)?.get("legal_entity_id");
-    let row=sqlx::query_as::<_,Resolution>("INSERT INTO inventory_discrepancy_resolutions(discrepancy_id,legal_entity_id,resolution,reason,evidence_reference,resolved_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,discrepancy_id,resolution,reason,evidence_reference,resolved_by,resolved_at")
-        .bind(id).bind(entity).bind(resolution).bind(reason)
-        .bind(i.evidence_reference.as_deref().map(str::trim).filter(|x|!x.is_empty()))
-        .bind(actor.id).fetch_one(&mut *tx).await?;
+    let exists=sqlx::query("SELECT d.id FROM inventory_discrepancies d JOIN inventory_campaigns c ON c.id=d.campaign_id JOIN user_legal_entities ue ON ue.legal_entity_id=c.legal_entity_id WHERE d.id=$1 AND d.status='open' AND ue.user_id=$2 FOR UPDATE OF d").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?;
+    if exists.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    let row=sqlx::query_as::<_,Resolution>("INSERT INTO inventory_discrepancy_resolutions(discrepancy_id,resolution,reason,evidence_reference,resolved_by) VALUES($1,$2,$3,$4,$5) RETURNING id,discrepancy_id,resolution,reason,evidence_reference,resolved_by,resolved_at").bind(id).bind(resolution).bind(reason).bind(i.evidence_reference.as_deref().map(str::trim).filter(|x|!x.is_empty())).bind(actor.id).fetch_one(&mut *tx).await?;
     sqlx::query("UPDATE inventory_discrepancies SET status='resolved' WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -713,6 +722,10 @@ mod database_tests {
             .unwrap()
             .0;
         assert_eq!(active.status, "active");
+        let moved_branch: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'REMOTE','Remote Office') RETURNING id")
+            .bind(entity).fetch_one(&state.pool).await.unwrap();
+        sqlx::query("UPDATE assets SET branch_id=$1 WHERE id=$2")
+            .bind(moved_branch).bind(asset).execute(&state.pool).await.unwrap();
 
         let unknown = capture_scan(
             State(state.clone()),
@@ -734,7 +747,7 @@ mod database_tests {
         let valid_input = || ScanInput {
             client_event_id: "offline-valid".into(),
             raw_identifier: identifier.identifier_value.clone(),
-            observed_branch_id: Some(branch),
+            observed_branch_id: Some(moved_branch),
             observed_location_id: None,
             observed_custodian_user_id: Some(user),
             note: None,
@@ -802,12 +815,14 @@ mod database_tests {
                 .await
                 .unwrap()
                 .0;
-        assert_eq!(discrepancies.len(), 1);
-        assert_eq!(discrepancies[0].discrepancy_type, "missing");
+        assert_eq!(discrepancies.len(), 2);
+        assert!(discrepancies.iter().any(|d| d.discrepancy_type == "missing"));
+        assert!(discrepancies.iter().any(|d| d.discrepancy_type == "moved"));
+        let missing = discrepancies.iter().find(|d| d.discrepancy_type == "missing").unwrap();
         let resolved = resolve_discrepancy(
             State(state.clone()),
             headers.clone(),
-            Path(discrepancies[0].id),
+            Path(missing.id),
             Json(ResolutionInput {
                 resolution: "asset_not_located".into(),
                 reason: "Confirmed not found during recount".into(),
@@ -822,6 +837,6 @@ mod database_tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(after[0].status, "resolved");
+        assert!(after.iter().any(|d| d.id == missing.id && d.status == "resolved"));
     }
 }
