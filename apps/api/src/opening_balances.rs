@@ -1378,7 +1378,7 @@ mod database_tests {
         .0;
         assert_eq!(replay.id, created.id);
 
-        let approved = approve_opening_balance_import(State(state), headers, Path(created.id))
+        let approved = approve_opening_balance_import(State(state.clone()), headers.clone(), Path(created.id))
             .await
             .unwrap()
             .0;
