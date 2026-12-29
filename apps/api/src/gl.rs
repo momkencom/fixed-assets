@@ -704,7 +704,7 @@ pub async fn import_gl_balances(
             "GL import period must belong to the selected legal entity".into(),
         ));
     }
-    if let Some(existing)=sqlx::query("SELECT id,source_reference,accounting_period_id,imported_at FROM gl_balance_imports WHERE legal_entity_id=$1 AND idempotency_key=$2")
+    if let Some(existing)=sqlx::query("SELECT id,source_reference,accounting_period_id,imported_at FROM gl_balance_imports WHERE legal_entity_id=$1 AND idempotency_key=$2 AND is_finalized=TRUE")
       .bind(i.legal_entity_id).bind(i.idempotency_key.trim()).fetch_optional(&mut *tx).await? {
         if existing.get::<String,_>("source_reference")!=i.source_reference.trim() || existing.get::<Uuid,_>("accounting_period_id")!=i.accounting_period_id {
             return Err(ApiError::Validation("GL import idempotency key was reused with a different source".into()));
@@ -766,6 +766,8 @@ pub async fn import_gl_balances(
         sqlx::query("INSERT INTO gl_balance_import_lines(import_id,legal_entity_id,account_id,currency,debit_balance,credit_balance) VALUES($1,$2,$3,$4,$5,$6)")
    .bind(import_id).bind(i.legal_entity_id).bind(line.account_id).bind(line.currency.trim()).bind(parse_money(&line.debit_balance,"debit_balance")?).bind(parse_money(&line.credit_balance,"credit_balance")?).execute(&mut *tx).await?;
     }
+    sqlx::query("UPDATE gl_balance_imports SET is_finalized=TRUE WHERE id=$1 AND is_finalized=FALSE")
+        .bind(import_id).execute(&mut *tx).await?;
     let imported_at: DateTime<Utc> =
         sqlx::query_scalar("SELECT imported_at FROM gl_balance_imports WHERE id=$1")
             .bind(import_id)
@@ -886,6 +888,8 @@ pub async fn reconcile_gl(
         sqlx::query("INSERT INTO reconciliation_lines(run_id,legal_entity_id,account_id,currency,subledger_balance,gl_balance,difference,status,source_references) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
    .bind(run_id).bind(entity).bind(account).bind(&currency).bind(subledger).bind(gl_balance).bind(difference).bind(status).bind(refs).execute(&mut *tx).await?;
     }
+    sqlx::query("UPDATE reconciliation_runs SET is_finalized=TRUE WHERE id=$1 AND is_finalized=FALSE")
+        .bind(run_id).execute(&mut *tx).await?;
     let run=sqlx::query_as::<_,ReconciliationRun>("SELECT id,legal_entity_id,accounting_book_id,accounting_period_id,gl_import_id,status,matched_count,unmatched_count,total_difference,created_at FROM reconciliation_runs WHERE id=$1")
   .bind(run_id).fetch_one(&mut *tx).await?;
     let lines=sqlx::query_as::<_,ReconciliationLine>("SELECT id,run_id,account_id,currency,subledger_balance,gl_balance,difference,status,source_references FROM reconciliation_lines WHERE run_id=$1 ORDER BY account_id").bind(run_id).fetch_all(&mut *tx).await?;
@@ -1324,6 +1328,8 @@ mod database_tests {
         .unwrap()
         .0;
         assert_eq!(import.line_count, 4);
+        assert!(sqlx::query("INSERT INTO gl_balance_import_lines(import_id,legal_entity_id,account_id,currency,debit_balance,credit_balance) VALUES($1,$2,$3,'YER',1,0)")
+            .bind(import.id).bind(entity).bind(fixed.id).execute(&state.pool).await.is_err());
         let import_replay = import_gl_balances(
             State(state.clone()),
             headers.clone(),
@@ -1380,6 +1386,8 @@ mod database_tests {
         assert_eq!(reconcile.run.unmatched_count, 3);
         assert_eq!(reconcile.lines.len(), 4);
         assert_eq!(reconcile.run.total_difference, Decimal::from(40));
+        assert!(sqlx::query("INSERT INTO reconciliation_lines(run_id,legal_entity_id,account_id,currency,subledger_balance,gl_balance,difference,status,source_references) VALUES($1,$2,$3,'YER',0,0,0,'matched','[]')")
+            .bind(reconcile.run.id).bind(entity).bind(fixed.id).execute(&state.pool).await.is_err());
 
         // A reversal must not be journaled from an original batch that is only previewed.
         let pending_event:Uuid=sqlx::query_scalar("INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by) VALUES($1,$2,'capitalization',$3,'2025-03-01','draft','GL-CAP-PENDING','Pending capitalization',50,'{}','{}',$4) RETURNING id")

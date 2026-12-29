@@ -89,6 +89,7 @@ CREATE TABLE gl_balance_imports (
  accounting_period_id UUID NOT NULL,
  source_reference VARCHAR(160) NOT NULL,
  idempotency_key VARCHAR(120) NOT NULL,
+ is_finalized BOOLEAN NOT NULL DEFAULT FALSE,
  imported_by UUID NOT NULL REFERENCES users(id),
  imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
  UNIQUE(legal_entity_id,idempotency_key),
@@ -121,6 +122,7 @@ CREATE TABLE reconciliation_runs (
  accounting_period_id UUID NOT NULL,
  gl_import_id UUID NOT NULL,
  status VARCHAR(16) NOT NULL DEFAULT 'completed' CHECK(status='completed'),
+ is_finalized BOOLEAN NOT NULL DEFAULT FALSE,
  matched_count INTEGER NOT NULL DEFAULT 0,
  unmatched_count INTEGER NOT NULL DEFAULT 0,
  total_difference NUMERIC(20,4) NOT NULL DEFAULT 0,
@@ -216,17 +218,23 @@ BEGIN RAISE EXCEPTION 'audit events are append-only'; END;
 $$;
 CREATE TRIGGER audit_events_append_only BEFORE UPDATE OR DELETE ON audit_events FOR EACH ROW EXECUTE FUNCTION prevent_audit_event_mutation();
 
-CREATE FUNCTION protect_exported_journal_lines() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE batch_status VARCHAR(16);
-DECLARE batch_id UUID;
+CREATE FUNCTION protect_exported_journal_lines() RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE old_status VARCHAR(16);
+DECLARE new_status VARCHAR(16);
 BEGIN
- IF TG_OP='DELETE' THEN batch_id:=OLD.journal_batch_id; ELSE batch_id:=NEW.journal_batch_id; END IF;
- SELECT status INTO batch_status FROM journal_batches WHERE id=batch_id;
- IF batch_status='exported' THEN RAISE EXCEPTION 'exported journal lines are immutable'; END IF;
+ IF TG_OP='UPDATE' OR TG_OP='DELETE' THEN
+  SELECT status INTO old_status FROM journal_batches WHERE id=OLD.journal_batch_id;
+ END IF;
+ IF TG_OP='INSERT' OR TG_OP='UPDATE' THEN
+  SELECT status INTO new_status FROM journal_batches WHERE id=NEW.journal_batch_id;
+ END IF;
+ IF old_status='exported' OR new_status='exported' THEN
+  RAISE EXCEPTION 'exported journal lines are immutable';
+ END IF;
  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
  RETURN NEW;
 END;
-$$;
+$;
 CREATE TRIGGER journal_lines_immutable_after_export BEFORE INSERT OR UPDATE OR DELETE ON journal_lines FOR EACH ROW EXECUTE FUNCTION protect_exported_journal_lines();
 
 CREATE FUNCTION protect_journal_batch_state() RETURNS trigger LANGUAGE plpgsql AS $func$
@@ -276,17 +284,65 @@ BEGIN RAISE EXCEPTION 'journal batches cannot be deleted'; END;
 $$;
 CREATE TRIGGER journal_batches_no_delete BEFORE DELETE ON journal_batches FOR EACH ROW EXECUTE FUNCTION prevent_journal_batch_delete();
 
-CREATE FUNCTION prevent_gl_import_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN RAISE EXCEPTION 'imported GL balance evidence is immutable'; END;
-$$;
-CREATE TRIGGER gl_balance_import_lines_append_only BEFORE UPDATE OR DELETE ON gl_balance_import_lines FOR EACH ROW EXECUTE FUNCTION prevent_gl_import_mutation();
-CREATE TRIGGER gl_balance_imports_append_only BEFORE UPDATE OR DELETE ON gl_balance_imports FOR EACH ROW EXECUTE FUNCTION prevent_gl_import_mutation();
+CREATE FUNCTION protect_gl_balance_import_state() RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+ IF TG_OP='DELETE' THEN RAISE EXCEPTION 'imported GL balance evidence is immutable'; END IF;
+ IF OLD.is_finalized OR NEW.is_finalized IS DISTINCT FROM TRUE
+ OR NEW.id IS DISTINCT FROM OLD.id
+ OR NEW.legal_entity_id IS DISTINCT FROM OLD.legal_entity_id
+ OR NEW.accounting_period_id IS DISTINCT FROM OLD.accounting_period_id
+ OR NEW.source_reference IS DISTINCT FROM OLD.source_reference
+ OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
+ OR NEW.imported_by IS DISTINCT FROM OLD.imported_by
+ OR NEW.imported_at IS DISTINCT FROM OLD.imported_at THEN
+  RAISE EXCEPTION 'GL imports may only be finalized once without changing source data';
+ END IF;
+ RETURN NEW;
+END;
+$;
+CREATE FUNCTION protect_gl_balance_import_lines() RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE finalized BOOLEAN;
+BEGIN
+ IF TG_OP<>'INSERT' THEN RAISE EXCEPTION 'imported GL balance lines are immutable'; END IF;
+ SELECT is_finalized INTO finalized FROM gl_balance_imports WHERE id=NEW.import_id FOR UPDATE;
+ IF finalized IS DISTINCT FROM FALSE THEN RAISE EXCEPTION 'cannot add lines to a finalized GL import'; END IF;
+ RETURN NEW;
+END;
+$;
+CREATE TRIGGER gl_balance_import_lines_append_only BEFORE INSERT OR UPDATE OR DELETE ON gl_balance_import_lines FOR EACH ROW EXECUTE FUNCTION protect_gl_balance_import_lines();
+CREATE TRIGGER gl_balance_imports_append_only BEFORE UPDATE OR DELETE ON gl_balance_imports FOR EACH ROW EXECUTE FUNCTION protect_gl_balance_import_state();
 
-CREATE FUNCTION prevent_reconciliation_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN RAISE EXCEPTION 'reconciliation results are immutable'; END;
-$$;
-CREATE TRIGGER reconciliation_lines_append_only BEFORE UPDATE OR DELETE ON reconciliation_lines FOR EACH ROW EXECUTE FUNCTION prevent_reconciliation_mutation();
-CREATE TRIGGER reconciliation_runs_append_only BEFORE UPDATE OR DELETE ON reconciliation_runs FOR EACH ROW EXECUTE FUNCTION prevent_reconciliation_mutation();
+CREATE FUNCTION protect_reconciliation_run_state() RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+ IF TG_OP='DELETE' THEN RAISE EXCEPTION 'reconciliation results are immutable'; END IF;
+ IF OLD.is_finalized OR NEW.is_finalized IS DISTINCT FROM TRUE
+ OR NEW.id IS DISTINCT FROM OLD.id
+ OR NEW.legal_entity_id IS DISTINCT FROM OLD.legal_entity_id
+ OR NEW.accounting_book_id IS DISTINCT FROM OLD.accounting_book_id
+ OR NEW.accounting_period_id IS DISTINCT FROM OLD.accounting_period_id
+ OR NEW.gl_import_id IS DISTINCT FROM OLD.gl_import_id
+ OR NEW.status IS DISTINCT FROM OLD.status
+ OR NEW.matched_count IS DISTINCT FROM OLD.matched_count
+ OR NEW.unmatched_count IS DISTINCT FROM OLD.unmatched_count
+ OR NEW.total_difference IS DISTINCT FROM OLD.total_difference
+ OR NEW.created_by IS DISTINCT FROM OLD.created_by
+ OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+  RAISE EXCEPTION 'reconciliation runs may only be finalized once without changing results';
+ END IF;
+ RETURN NEW;
+END;
+$;
+CREATE FUNCTION protect_reconciliation_lines() RETURNS trigger LANGUAGE plpgsql AS $
+DECLARE finalized BOOLEAN;
+BEGIN
+ IF TG_OP<>'INSERT' THEN RAISE EXCEPTION 'reconciliation lines are immutable'; END IF;
+ SELECT is_finalized INTO finalized FROM reconciliation_runs WHERE id=NEW.run_id FOR UPDATE;
+ IF finalized IS DISTINCT FROM FALSE THEN RAISE EXCEPTION 'cannot add lines to a finalized reconciliation'; END IF;
+ RETURN NEW;
+END;
+$;
+CREATE TRIGGER reconciliation_lines_append_only BEFORE INSERT OR UPDATE OR DELETE ON reconciliation_lines FOR EACH ROW EXECUTE FUNCTION protect_reconciliation_lines();
+CREATE TRIGGER reconciliation_runs_append_only BEFORE UPDATE OR DELETE ON reconciliation_runs FOR EACH ROW EXECUTE FUNCTION protect_reconciliation_run_state();
 
 CREATE FUNCTION prevent_asset_gl_mapping_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION 'GL account mappings are versioned and append-only'; END;
