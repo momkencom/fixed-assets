@@ -185,7 +185,7 @@ pub async fn create_opening_balance_import(
     .await?
     .ok_or(ApiError::NotFound)?;
     let book_currency: String = book.get("currency");
-    if book_currency != currency {
+    if book_currency.trim() != currency {
         return Err(ApiError::Validation(
             "opening balance currency must match the accounting book currency; FX conversion is not supported".into(),
         ));
@@ -474,7 +474,7 @@ pub async fn import_closing_trial_balance(
     let book_currency: String = scope.get("currency");
     let period_end: NaiveDate = scope.get("ends_on");
     validate_closing_date(input.closing_date, period_end)?;
-    if book_currency != currency {
+    if book_currency.trim() != currency {
         return Err(ApiError::Validation("closing trial balance currency must match the accounting book; implicit FX conversion is disabled".into()));
     }
     if let Some(existing) = sqlx::query(
@@ -488,8 +488,8 @@ pub async fn import_closing_trial_balance(
         if existing.get::<Option<Uuid>, _>("accounting_book_id") != Some(input.accounting_book_id)
             || existing.get::<Uuid, _>("accounting_period_id") != input.accounting_period_id
             || existing.get::<Option<NaiveDate>, _>("closing_date") != Some(input.closing_date)
-            || existing.get::<Option<String>, _>("currency").as_deref() != Some(currency.as_str())
-            || existing.get::<Option<String>, _>("source_payload_sha256").as_deref() != Some(payload_hash.as_str())
+            || existing.get::<Option<String>, _>("currency").as_deref().map(str::trim) != Some(currency.as_str())
+            || existing.get::<Option<String>, _>("source_payload_sha256").as_deref().map(str::trim) != Some(payload_hash.as_str())
         {
             return Err(ApiError::Validation("closing import idempotency key was reused with a different payload".into()));
         }
