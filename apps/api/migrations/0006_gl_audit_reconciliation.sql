@@ -192,13 +192,15 @@ BEGIN
  action_name:=lower(TG_OP);
  IF TG_OP='UPDATE' AND before_data->>'status' IS DISTINCT FROM row_data->>'status' THEN action_name:='status_changed'; END IF;
  INSERT INTO audit_events(legal_entity_id,actor_id,action,object_type,object_id,effective_date,correlation_reference,before_snapshot,after_snapshot)
- VALUES(entity,actor_text::uuid,action_name,TG_TABLE_NAME,object,NULLIF(row_data->>'effective_date','')::date,
+ VALUES(entity,actor_text::uuid,action_name,TG_TABLE_NAME,object,COALESCE(NULLIF(row_data->>'effective_date','')::date,NULLIF(row_data->>'effective_from','')::date),
         COALESCE(row_data->>'source_reference',row_data->>'idempotency_key',row_data->>'client_event_id'),
         before_data,CASE WHEN TG_OP='DELETE' THEN '{}'::jsonb ELSE row_data END);
  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
  RETURN NEW;
 END;
 $$;
+CREATE TRIGGER audit_gl_accounts AFTER INSERT OR UPDATE ON gl_accounts FOR EACH ROW EXECUTE FUNCTION capture_asset_audit_event();
+CREATE TRIGGER audit_asset_gl_mappings AFTER INSERT OR UPDATE ON asset_gl_mappings FOR EACH ROW EXECUTE FUNCTION capture_asset_audit_event();
 CREATE TRIGGER audit_depreciation_runs AFTER INSERT OR UPDATE ON depreciation_runs FOR EACH ROW EXECUTE FUNCTION capture_asset_audit_event();
 CREATE TRIGGER audit_lifecycle_events AFTER INSERT OR UPDATE ON asset_lifecycle_events FOR EACH ROW EXECUTE FUNCTION capture_asset_audit_event();
 CREATE TRIGGER audit_custody_events AFTER INSERT ON asset_custody_events FOR EACH ROW EXECUTE FUNCTION capture_asset_audit_event();
@@ -227,13 +229,30 @@ END;
 $$;
 CREATE TRIGGER journal_lines_immutable_after_export BEFORE INSERT OR UPDATE OR DELETE ON journal_lines FOR EACH ROW EXECUTE FUNCTION protect_exported_journal_lines();
 
-CREATE FUNCTION protect_journal_batch_state() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION protect_journal_batch_state() RETURNS trigger LANGUAGE plpgsql AS $
 BEGIN
  IF OLD.status='exported' THEN RAISE EXCEPTION 'exported journal batches are immutable'; END IF;
- IF NEW.status<>'exported' OR OLD.status<>'previewed' THEN RAISE EXCEPTION 'journal batches may only transition from previewed to exported'; END IF;
+ IF NEW.status<>'exported' OR OLD.status<>'previewed'
+ OR NEW.id IS DISTINCT FROM OLD.id
+ OR NEW.legal_entity_id IS DISTINCT FROM OLD.legal_entity_id
+ OR NEW.accounting_book_id IS DISTINCT FROM OLD.accounting_book_id
+ OR NEW.accounting_period_id IS DISTINCT FROM OLD.accounting_period_id
+ OR NEW.source_type IS DISTINCT FROM OLD.source_type
+ OR NEW.source_id IS DISTINCT FROM OLD.source_id
+ OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
+ OR NEW.currency IS DISTINCT FROM OLD.currency
+ OR NEW.total_debit IS DISTINCT FROM OLD.total_debit
+ OR NEW.total_credit IS DISTINCT FROM OLD.total_credit
+ OR NEW.line_count IS DISTINCT FROM OLD.line_count
+ OR NEW.snapshot IS DISTINCT FROM OLD.snapshot
+ OR NEW.created_by IS DISTINCT FROM OLD.created_by
+ OR NEW.created_at IS DISTINCT FROM OLD.created_at
+ OR NEW.exported_by IS NULL OR NEW.exported_at IS NULL THEN
+  RAISE EXCEPTION 'journal batches may only transition from previewed to exported without changing source or totals';
+ END IF;
  RETURN NEW;
 END;
-$$;
+$;
 CREATE TRIGGER journal_batches_export_transition BEFORE UPDATE ON journal_batches FOR EACH ROW EXECUTE FUNCTION protect_journal_batch_state();
 
 INSERT INTO permissions(name,description) VALUES
@@ -268,3 +287,8 @@ BEGIN RAISE EXCEPTION 'reconciliation results are immutable'; END;
 $$;
 CREATE TRIGGER reconciliation_lines_append_only BEFORE UPDATE OR DELETE ON reconciliation_lines FOR EACH ROW EXECUTE FUNCTION prevent_reconciliation_mutation();
 CREATE TRIGGER reconciliation_runs_append_only BEFORE UPDATE OR DELETE ON reconciliation_runs FOR EACH ROW EXECUTE FUNCTION prevent_reconciliation_mutation();
+
+CREATE FUNCTION prevent_asset_gl_mapping_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'GL account mappings are versioned and append-only'; END;
+$$;
+CREATE TRIGGER asset_gl_mappings_append_only BEFORE UPDATE OR DELETE ON asset_gl_mappings FOR EACH ROW EXECUTE FUNCTION prevent_asset_gl_mapping_mutation();
