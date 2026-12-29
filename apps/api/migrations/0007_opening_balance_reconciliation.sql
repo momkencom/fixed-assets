@@ -183,11 +183,15 @@ INSERT INTO permissions(name)
 VALUES ('gl:opening_balance:approve')
 ON CONFLICT (name) DO NOTHING;
 
+INSERT INTO roles(name, description)
+VALUES ('financial_controller', 'Approve fixed-asset opening balance evidence')
+ON CONFLICT (name) DO NOTHING;
+
 INSERT INTO role_permissions(role_id, permission_id)
 SELECT r.id, p.id
 FROM roles r
 JOIN permissions p ON p.name = 'gl:opening_balance:approve'
-WHERE r.name IN ('admin', 'financial_controller')
+WHERE r.name IN ('administrator', 'financial_controller')
 ON CONFLICT DO NOTHING;
 
 
