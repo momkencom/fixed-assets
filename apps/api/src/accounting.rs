@@ -847,7 +847,7 @@ mod lifecycle_depreciation_integration_tests {
         headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
 
         let preview = preview_run(
-            State(state),
+            State(state.clone()),
             headers,
             Json(PreviewInput {
                 accounting_book_id: book,
