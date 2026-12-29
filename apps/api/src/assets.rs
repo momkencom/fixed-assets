@@ -1,4 +1,8 @@
-use crate::{auth::{ensure_origin, require_permission}, db::AppState, error::ApiError};
+use crate::{
+    auth::{ensure_origin, require_permission},
+    db::AppState,
+    error::ApiError,
+};
 use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
@@ -295,12 +299,7 @@ mod tests {
             .await;
             assert!(matches!(category, Err(ApiError::Forbidden)));
 
-            let asset = create_asset(
-                State(state.clone()),
-                headers.clone(),
-                Json(sample()),
-            )
-            .await;
+            let asset = create_asset(State(state.clone()), headers.clone(), Json(sample())).await;
             assert!(matches!(asset, Err(ApiError::Forbidden)));
 
             let updated = update_asset(
