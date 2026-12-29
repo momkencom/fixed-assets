@@ -126,7 +126,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/api/gl/opening-balances/{id}/conflicts",
-            post(opening_balances::create_opening_balance_evidence_conflict),
+            get(opening_balances::list_opening_balance_evidence_conflicts)
+                .post(opening_balances::create_opening_balance_evidence_conflict),
         )
         .route(
             "/api/gl/opening-balances/conflicts/{conflict_id}/resolve",
