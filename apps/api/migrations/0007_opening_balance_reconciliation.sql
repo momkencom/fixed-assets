@@ -145,7 +145,7 @@ CREATE TRIGGER asset_opening_accum_immutable
 -- Approval evidence is part of the append-only audit trail. The approver, not
 -- the original creator, is the actor on an approval transition.
 CREATE FUNCTION capture_opening_balance_audit_event() RETURNS trigger
-LANGUAGE plpgsql AS $
+LANGUAGE plpgsql AS $opening_audit$
 DECLARE actor UUID;
 DECLARE before_data JSONB := '{}'::jsonb;
 DECLARE action_name VARCHAR(40) := 'created';
@@ -167,7 +167,7 @@ BEGIN
   );
   RETURN NEW;
 END;
-$;
+$opening_audit$;
 
 CREATE TRIGGER audit_opening_balance_imports
   AFTER INSERT OR UPDATE ON opening_balance_imports
