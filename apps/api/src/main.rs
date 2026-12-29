@@ -9,6 +9,7 @@ mod imports;
 mod inventory;
 mod lifecycle;
 mod organization;
+mod opening_balances;
 mod users;
 use axum::{
     extract::DefaultBodyLimit,
