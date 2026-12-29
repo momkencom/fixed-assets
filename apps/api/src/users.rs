@@ -112,3 +112,64 @@ pub async fn list_users(
             .collect(),
     ))
 }
+
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+    use axum::extract::State;
+    use chrono::{Duration, Utc};
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn user_list_is_limited_to_the_callers_legal_entities(pool: PgPool) {
+        let actor_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES('entity_a_admin','unused') RETURNING id",
+        )
+        .fetch_one(&pool).await.unwrap();
+        let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='administrator'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(actor_id).bind(role_id).execute(&pool).await.unwrap();
+
+        let entity_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES('ENTITY_A','Entity A') RETURNING id",
+        ).fetch_one(&pool).await.unwrap();
+        let entity_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES('ENTITY_B','Entity B') RETURNING id",
+        ).fetch_one(&pool).await.unwrap();
+        let visible_user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES('visible_user','unused') RETURNING id",
+        ).fetch_one(&pool).await.unwrap();
+        let hidden_user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES('hidden_user','unused') RETURNING id",
+        ).fetch_one(&pool).await.unwrap();
+
+        for (user_id, entity_id) in [
+            (actor_id, entity_a), (visible_user, entity_a), (hidden_user, entity_b),
+        ] {
+            sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+                .bind(user_id).bind(entity_id).execute(&pool).await.unwrap();
+        }
+
+        let token = Uuid::new_v4().to_string();
+        let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+            .bind(actor_id).bind(token_hash).bind(Utc::now() + Duration::hours(1))
+            .execute(&pool).await.unwrap();
+
+        let state = AppState {
+            pool, cookie_secure: false, web_origin: "https://app.example".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::COOKIE,
+            format!("momken_session={token}").parse().unwrap());
+
+        let result = list_users(State(state), headers).await.unwrap();
+        let ids: Vec<Uuid> = result.0.into_iter().map(|user| user.id).collect();
+        assert!(ids.contains(&actor_id));
+        assert!(ids.contains(&visible_user));
+        assert!(!ids.contains(&hidden_user));
+    }
+}
