@@ -1147,10 +1147,23 @@ pub async fn reconcile_opening_aware(
         }
         balances.insert(account, (row.get("net_balance"), source_references));
     }
-    for account in &mapped_accounts {
-        if !opening_dates.contains_key(account) {
-            return Err(ApiError::Validation(format!("mapped GL account {account} has no approved opening baseline; load an explicit zero balance when appropriate")));
-        }
+    let missing_baseline_accounts = mapped_accounts
+        .iter()
+        .filter(|account| !opening_dates.contains_key(*account))
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>();
+    if !missing_baseline_accounts.is_empty() {
+        let blocked = json!({
+            "status": "blocked_missing_opening_baseline",
+            "legal_entity_id": entity,
+            "accounting_book_id": input.accounting_book_id,
+            "accounting_period_id": input.accounting_period_id,
+            "gl_import_id": input.gl_import_id,
+            "missing_baseline_accounts": missing_baseline_accounts,
+            "message": "Each mapped GL account requires an approved opening balance, including an explicit zero balance where applicable."
+        });
+        tx.commit().await?;
+        return Ok(Json(blocked));
     }
     let cutoff = baseline_date.ok_or_else(|| {
         ApiError::Validation(
