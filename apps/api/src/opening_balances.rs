@@ -423,6 +423,8 @@ pub struct OpeningEvidenceConflictView {
     pub account_id: Uuid,
     pub candidate_evidence_tier: String,
     pub candidate_source_reference: String,
+    pub candidate_evidence_reference: String,
+    pub candidate_payload_sha256: String,
     pub candidate_debit_balance: String,
     pub candidate_credit_balance: String,
     pub status: String,
@@ -435,7 +437,7 @@ async fn load_opening_evidence_conflict(
     id: Uuid,
 ) -> Result<OpeningEvidenceConflictView, ApiError> {
     let row = sqlx::query(
-        "SELECT id,import_id,account_id,candidate_evidence_tier,candidate_source_reference,          candidate_debit_balance,candidate_credit_balance,status,resolution,resolution_note          FROM opening_balance_evidence_conflicts WHERE id=$1",
+        "SELECT id,import_id,account_id,candidate_evidence_tier,candidate_source_reference,candidate_evidence_reference,candidate_payload_sha256,          candidate_debit_balance,candidate_credit_balance,status,resolution,resolution_note          FROM opening_balance_evidence_conflicts WHERE id=$1",
     )
     .bind(id)
     .fetch_one(&mut **tx)
@@ -446,6 +448,8 @@ async fn load_opening_evidence_conflict(
         account_id: row.get("account_id"),
         candidate_evidence_tier: row.get("candidate_evidence_tier"),
         candidate_source_reference: row.get("candidate_source_reference"),
+        candidate_evidence_reference: row.get("candidate_evidence_reference"),
+        candidate_payload_sha256: row.get::<String, _>("candidate_payload_sha256").trim().into(),
         candidate_debit_balance: row.get::<Decimal, _>("candidate_debit_balance").to_string(),
         candidate_credit_balance: row.get::<Decimal, _>("candidate_credit_balance").to_string(),
         status: row.get("status"),
@@ -538,6 +542,46 @@ pub async fn create_opening_balance_evidence_conflict(
     let view = load_opening_evidence_conflict(&mut tx, conflict_id).await?;
     tx.commit().await?;
     Ok(Json(view))
+}
+
+
+pub async fn list_opening_balance_evidence_conflicts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(import_id): Path<Uuid>,
+) -> Result<Json<Vec<OpeningEvidenceConflictView>>, ApiError> {
+    ensure_origin(&headers, &state.web_origin)?;
+    let actor = require_permission(&state, &headers, Some("gl:read")).await?;
+    let entity: Option<Uuid> = sqlx::query_scalar(
+        "SELECT legal_entity_id FROM opening_balance_imports WHERE id=$1",
+    )
+    .bind(import_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let entity = entity.ok_or(ApiError::NotFound)?;
+    let access: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)",
+    )
+    .bind(actor.id)
+    .bind(entity)
+    .fetch_one(&state.pool)
+    .await?;
+    if !access {
+        return Err(ApiError::NotFound);
+    }
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM opening_balance_evidence_conflicts WHERE import_id=$1 ORDER BY created_at,id",
+    )
+    .bind(import_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut tx = state.pool.begin().await?;
+    let mut conflicts = Vec::with_capacity(ids.len());
+    for id in ids {
+        conflicts.push(load_opening_evidence_conflict(&mut tx, id).await?);
+    }
+    tx.commit().await?;
+    Ok(Json(conflicts))
 }
 
 pub async fn resolve_opening_balance_evidence_conflict(
