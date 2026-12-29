@@ -2382,8 +2382,22 @@ mod reconciliation_tests {
         .unwrap()
         .0;
         assert_eq!(asset_report.len(), 1);
-        assert_eq!(asset_report[0]["accumulated_depreciation"], "10");
-        assert_eq!(asset_report[0]["cost"], "70");
+        assert_eq!(
+            asset_report[0]["accumulated_depreciation"]
+                .as_str()
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::from(10)
+        );
+        assert_eq!(
+            asset_report[0]["cost"]
+                .as_str()
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::from(70)
+        );
         assert_eq!(
             asset_report[0]["opening_source_reference"],
             "AUDITED-OPENING-2024"
