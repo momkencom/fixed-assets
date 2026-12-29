@@ -172,9 +172,7 @@ mod database_tests {
             (visible_user, entity_a),
             (hidden_user, entity_b),
         ] {
-            sqlx::query(
-                "INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)",
-            )
+            sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
             .bind(user_id)
             .bind(entity_id)
             .execute(&pool)
