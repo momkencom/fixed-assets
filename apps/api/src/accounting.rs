@@ -326,12 +326,10 @@ fn prospective_schedule(
                 period_depreciation_balance += amount;
             }
             if adjustment.event_type == "disposal" || adjustment.event_type == "retirement" {
-                let ratio = adjustment
-                    .disposal_percent
-                    .unwrap_or(Decimal::from(100))
-                    / Decimal::from(100);
-                let removed = (period_depreciation_balance * ratio)
-                    .round_dp(c.rounding_scale as u32);
+                let ratio =
+                    adjustment.disposal_percent.unwrap_or(Decimal::from(100)) / Decimal::from(100);
+                let removed =
+                    (period_depreciation_balance * ratio).round_dp(c.rounding_scale as u32);
                 accumulated = (accumulated - removed).max(Decimal::ZERO);
                 period_depreciation_balance =
                     (period_depreciation_balance - removed).max(Decimal::ZERO);
