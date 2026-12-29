@@ -1413,6 +1413,40 @@ mod database_tests {
         .await
         .unwrap();
         assert_eq!(approval_actor, user);
+
+        // A row belonging to an approved package must not be movable into a
+        // pending package, which would otherwise bypass the append-only guard.
+        let pending = create_opening_balance_import(
+            State(state.clone()),
+            headers.clone(),
+            Json(OpeningBalanceImportInput {
+                legal_entity_id: entity,
+                accounting_book_id: book,
+                effective_date: NaiveDate::from_ymd_opt(2023, 12, 31).unwrap(),
+                currency: "YER".into(),
+                evidence_tier: "approved_opening_schedule".into(),
+                source_reference: "FINANCE-OPENING-2023".into(),
+                evidence_reference: "vault://opening/2023".into(),
+                idempotency_key: "OB-2023-BASELINE".into(),
+                accounts: vec![OpeningAccountLineInput {
+                    account_id: account,
+                    debit_balance: "90".into(),
+                    credit_balance: "0".into(),
+                }],
+                asset_opening_accumulated_depreciation: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(sqlx::query(
+            "UPDATE opening_balance_accounts SET import_id=$2 WHERE import_id=$1",
+        )
+        .bind(created.id)
+        .bind(pending.id)
+        .execute(&pool)
+        .await
+        .is_err());
     }
 }
 
