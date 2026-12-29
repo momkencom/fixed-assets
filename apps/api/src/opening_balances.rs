@@ -679,6 +679,7 @@ pub async fn reconcile_opening_aware(
     )
     .bind(input.accounting_book_id)
     .bind(entity)
+    .bind(period_start)
     .bind(period_end)
     .fetch_all(&mut *tx)
     .await?;
@@ -700,6 +701,26 @@ pub async fn reconcile_opening_aware(
 
     // Select the latest approved opening baseline for each mapped account before the
     // first day of the selected period. A zero balance must be explicitly supplied.
+    // A reversal may reference an older mapping snapshot. Include its original
+    // exported journal accounts in the reconciliation scope before baseline lookup.
+    let reversal_accounts = sqlx::query(
+        "SELECT DISTINCT jl.account_id FROM asset_lifecycle_events e \
+         JOIN journal_batches jb ON jb.source_type='lifecycle_event' AND jb.source_id=e.reversal_of \
+           AND jb.accounting_book_id=$1 AND jb.status='exported' \
+         JOIN journal_lines jl ON jl.journal_batch_id=jb.id \
+         WHERE e.legal_entity_id=$2 AND e.event_type='reversal' AND e.status='posted' \
+           AND e.effective_date>=$3 AND e.effective_date<=$4",
+    )
+    .bind(input.accounting_book_id)
+    .bind(entity)
+    .bind(period_start)
+    .bind(period_end)
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in reversal_accounts {
+        mapped_accounts.insert(row.get("account_id"));
+    }
+
     let opening_rows = sqlx::query(
         "SELECT DISTINCT ON(oba.account_id) oba.account_id,oba.debit_balance-oba.credit_balance AS net_balance,          obi.id AS opening_import_id,obi.effective_date          FROM opening_balance_accounts oba JOIN opening_balance_imports obi ON obi.id=oba.import_id          WHERE obi.legal_entity_id=$1 AND obi.accounting_book_id=$2 AND obi.currency=$3          AND obi.status='approved' AND obi.effective_date<$4          ORDER BY oba.account_id,obi.effective_date DESC,obi.created_at DESC",
     )
@@ -923,7 +944,9 @@ pub async fn reconcile_opening_aware(
             "reason": "account is not in the effective-dated asset GL mapping scope"
         }))
         .collect::<Vec<_>>();
+    let run_id = Uuid::new_v4();
     let result = json!({
+        "id": run_id,
         "legal_entity_id": entity,
         "accounting_book_id": input.accounting_book_id,
         "accounting_period_id": input.accounting_period_id,
@@ -954,14 +977,8 @@ pub async fn reconcile_opening_aware(
     .bind(total_difference)
     .bind(&result)
     .bind(actor.id)
-    .fetch_one(&mut *tx)
+    .execute(&mut *tx)
     .await?;
-    let result = json!({"id":run_id,"result":result});
-    sqlx::query("UPDATE opening_aware_reconciliation_runs SET result=$2 WHERE id=$1")
-        .bind(run_id)
-        .bind(&result)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
     Ok(Json(result))
 }
