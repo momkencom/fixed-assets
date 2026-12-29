@@ -8,6 +8,7 @@ mod gl;
 mod imports;
 mod inventory;
 mod lifecycle;
+pub mod opening_balances;
 mod organization;
 mod users;
 use axum::{
@@ -107,6 +108,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/gl/journals/{id}/export", post(gl::export_journal))
         .route("/api/gl/balances/import", post(gl::import_gl_balances))
         .route("/api/gl/reconciliation", post(gl::reconcile_gl))
+        .route(
+            "/api/gl/reconciliation/opening-aware",
+            post(opening_balances::reconcile_opening_aware),
+        )
+        .route(
+            "/api/gl/opening-balances",
+            post(opening_balances::create_opening_balance_import),
+        )
+        .route(
+            "/api/gl/balances/import/closing",
+            post(opening_balances::import_closing_trial_balance),
+        )
+        .route(
+            "/api/gl/opening-balances/{id}/approve",
+            post(opening_balances::approve_opening_balance_import),
+        )
+        .route(
+            "/api/gl/opening-balances/{id}/conflicts",
+            get(opening_balances::list_opening_balance_evidence_conflicts)
+                .post(opening_balances::create_opening_balance_evidence_conflict),
+        )
+        .route(
+            "/api/gl/opening-balances/conflicts/{conflict_id}/resolve",
+            post(opening_balances::resolve_opening_balance_evidence_conflict),
+        )
         .route("/api/reports/{report_type}", get(gl::run_report))
         .route("/api/audit-events", get(gl::list_audit_events))
         .route(
