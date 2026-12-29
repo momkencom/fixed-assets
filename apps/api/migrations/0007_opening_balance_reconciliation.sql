@@ -142,10 +142,36 @@ CREATE TRIGGER asset_opening_accum_immutable
   BEFORE INSERT OR UPDATE OR DELETE ON asset_opening_accumulated_depreciation
   FOR EACH ROW EXECUTE FUNCTION prevent_approved_opening_balance_mutation();
 
--- Approval evidence is part of the append-only audit trail.
+-- Approval evidence is part of the append-only audit trail. The approver, not
+-- the original creator, is the actor on an approval transition.
+CREATE FUNCTION capture_opening_balance_audit_event() RETURNS trigger
+LANGUAGE plpgsql AS $
+DECLARE actor UUID;
+DECLARE before_data JSONB := '{}'::jsonb;
+DECLARE action_name VARCHAR(40) := 'created';
+BEGIN
+  actor := NEW.created_by;
+  IF TG_OP = 'UPDATE' THEN
+    before_data := to_jsonb(OLD);
+    actor := COALESCE(NEW.approved_by, NEW.created_by);
+    IF OLD.status IS DISTINCT FROM NEW.status THEN
+      action_name := 'status_changed';
+    END IF;
+  END IF;
+  INSERT INTO audit_events(
+    legal_entity_id, actor_id, action, object_type, object_id,
+    effective_date, correlation_reference, before_snapshot, after_snapshot
+  ) VALUES (
+    NEW.legal_entity_id, actor, action_name, 'opening_balance_imports', NEW.id,
+    NEW.effective_date, NEW.source_reference, before_data, to_jsonb(NEW)
+  );
+  RETURN NEW;
+END;
+$;
+
 CREATE TRIGGER audit_opening_balance_imports
   AFTER INSERT OR UPDATE ON opening_balance_imports
-  FOR EACH ROW EXECUTE FUNCTION capture_asset_audit_event();
+  FOR EACH ROW EXECUTE FUNCTION capture_opening_balance_audit_event();
 
 
 -- Dedicated approval permission; administrators and Financial Controllers receive it
