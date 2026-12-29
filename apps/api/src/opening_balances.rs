@@ -1887,6 +1887,31 @@ mod reconciliation_tests {
         let offset: Uuid = sqlx::query_scalar(
             "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'2000','Capitalization offset','liability',$2) RETURNING id",
         ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
+        let proceeds: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'1100','Disposal proceeds','asset',$2) RETURNING id",
+        )
+        .bind(entity)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let gain: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'4200','Disposal gain','revenue',$2) RETURNING id",
+        )
+        .bind(entity)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let loss: Uuid = sqlx::query_scalar(
+            "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'6200','Disposal loss','expense',$2) RETURNING id",
+        )
+        .bind(entity)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
         let unmapped_debit: Uuid = sqlx::query_scalar(
             "INSERT INTO gl_accounts(legal_entity_id,code,name,account_type,created_by) VALUES($1,'9990','Unmapped debit','asset',$2) RETURNING id",
         ).bind(entity).bind(user).fetch_one(&pool).await.unwrap();
@@ -1908,6 +1933,21 @@ mod reconciliation_tests {
         .bind(book)
         .bind(fixed)
         .bind(offset)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,fixed_asset_account_id,accumulated_depreciation_account_id,proceeds_account_id,gain_account_id,loss_account_id,effective_from,created_by) VALUES($1,$2,'disposal',$3,$4,$5,$6,$7,'2024-12-31',$8)",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(fixed)
+        .bind(accum)
+        .bind(proceeds)
+        .bind(gain)
+        .bind(loss)
         .bind(user)
         .execute(&pool)
         .await
@@ -2014,6 +2054,35 @@ mod reconciliation_tests {
         .await
         .unwrap();
 
+        let disposal_event: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,source_reference,amount,proceeds,disposal_percent,before_snapshot,after_snapshot,created_by) VALUES($1,$2,'disposal',$3,'2025-09-30','draft','DISP-2025-01','Partial disposal with proceeds and gain','DISPOSAL-2025-01',50,35,50,'{}','{}',$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(asset)
+        .bind(period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO asset_lifecycle_book_entries(event_id,legal_entity_id,asset_id,accounting_book_id,cost_before,cost_delta,cost_after,accumulated_depreciation_before,accumulated_depreciation_delta,accumulated_depreciation_after,proceeds,carrying_value_delta,snapshot) VALUES($1,$2,$3,$4,120,-50,70,30,-20,10,35,5,'{}')",
+        )
+        .bind(disposal_event)
+        .bind(entity)
+        .bind(asset)
+        .bind(book)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE asset_lifecycle_events SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1",
+        )
+        .bind(disposal_event)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
         let token = "opening-reconcile-session";
         let token_hash = Sha256::digest(token.as_bytes())
             .iter()
@@ -2071,6 +2140,21 @@ mod reconciliation_tests {
                         debit_balance: "0".into(),
                         credit_balance: "80".into(),
                     },
+                    OpeningAccountLineInput {
+                        account_id: proceeds,
+                        debit_balance: "0".into(),
+                        credit_balance: "0".into(),
+                    },
+                    OpeningAccountLineInput {
+                        account_id: gain,
+                        debit_balance: "0".into(),
+                        credit_balance: "0".into(),
+                    },
+                    OpeningAccountLineInput {
+                        account_id: loss,
+                        debit_balance: "0".into(),
+                        credit_balance: "0".into(),
+                    },
                 ],
                 asset_opening_accumulated_depreciation: vec![AssetOpeningAccumulatedInput {
                     asset_id: asset,
@@ -2120,6 +2204,21 @@ mod reconciliation_tests {
                         account_id: offset,
                         debit_balance: "0".into(),
                         credit_balance: "100".into(),
+                    },
+                    ClosingBalanceLineInput {
+                        account_id: proceeds,
+                        debit_balance: "35".into(),
+                        credit_balance: "0".into(),
+                    },
+                    ClosingBalanceLineInput {
+                        account_id: gain,
+                        debit_balance: "0".into(),
+                        credit_balance: "5".into(),
+                    },
+                    ClosingBalanceLineInput {
+                        account_id: loss,
+                        debit_balance: "0".into(),
+                        credit_balance: "0".into(),
                     },
                     ClosingBalanceLineInput {
                         account_id: unmapped_debit,
@@ -2202,6 +2301,39 @@ mod reconciliation_tests {
         .await
         .unwrap();
 
+        let disposal_batch: Uuid = sqlx::query_scalar(
+            "INSERT INTO journal_batches(legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,idempotency_key,currency,status,total_debit,total_credit,line_count,snapshot,created_by) VALUES($1,$2,$3,'lifecycle_event',$4,'JRN-DISP-2025','YER','previewed',55,55,4,'{}',$5) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(period)
+        .bind(disposal_event)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO journal_lines(journal_batch_id,legal_entity_id,line_number,account_id,asset_id,debit,credit,currency,description) VALUES($1,$2,1,$3,$4,20,0,'YER','Accumulated depreciation removed'),($1,$2,2,$5,$4,35,0,'YER','Disposal proceeds'),($1,$2,3,$6,$4,0,50,'YER','Gross cost removed'),($1,$2,4,$7,$4,0,5,'YER','Disposal gain')",
+        )
+        .bind(disposal_batch)
+        .bind(entity)
+        .bind(accum)
+        .bind(asset)
+        .bind(proceeds)
+        .bind(fixed)
+        .bind(gain)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE journal_batches SET status='exported',exported_by=$2,exported_at=NOW() WHERE id=$1",
+        )
+        .bind(disposal_batch)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
         let request = OpeningAwareReconciliationInput {
             accounting_book_id: book,
             accounting_period_id: period,
@@ -2211,7 +2343,7 @@ mod reconciliation_tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(first["matched_count"], 4);
+        assert_eq!(first["matched_count"], 7);
         assert_eq!(first["unmatched_count"], 0);
         assert_eq!(first["excluded_unmapped_count"], 2);
 
@@ -2231,7 +2363,7 @@ mod reconciliation_tests {
         .unwrap()
         .0;
         assert_eq!(asset_report.len(), 1);
-        assert_eq!(asset_report[0]["accumulated_depreciation"], "30");
+        assert_eq!(asset_report[0]["accumulated_depreciation"], "10");
         assert_eq!(
             asset_report[0]["opening_source_reference"],
             "AUDITED-OPENING-2024"
