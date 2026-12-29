@@ -41,6 +41,358 @@ pub enum EvidenceTier {
     SignedAuditedTrialBalance,
 }
 
+
+use crate::{
+    auth::{ensure_origin, require_permission},
+    db::AppState,
+    error::ApiError,
+};
+use axum::{extract::{Path, State}, http::HeaderMap, Json};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+pub struct OpeningAccountLineInput {
+    pub account_id: Uuid,
+    pub debit_balance: String,
+    pub credit_balance: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssetOpeningAccumulatedInput {
+    pub asset_id: Uuid,
+    pub account_id: Uuid,
+    pub accumulated_depreciation: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpeningBalanceImportInput {
+    pub legal_entity_id: Uuid,
+    pub accounting_book_id: Uuid,
+    pub effective_date: NaiveDate,
+    pub currency: String,
+    pub evidence_tier: String,
+    pub source_reference: String,
+    pub evidence_reference: String,
+    pub idempotency_key: String,
+    pub accounts: Vec<OpeningAccountLineInput>,
+    #[serde(default)]
+    pub asset_opening_accumulated_depreciation: Vec<AssetOpeningAccumulatedInput>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpeningBalanceImportView {
+    pub id: Uuid,
+    pub legal_entity_id: Uuid,
+    pub accounting_book_id: Uuid,
+    pub effective_date: NaiveDate,
+    pub currency: String,
+    pub evidence_tier: String,
+    pub source_reference: String,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub account_line_count: i64,
+    pub asset_line_count: i64,
+}
+
+fn parse_opening_amount(value: &str, field: &str) -> Result<Decimal, ApiError> {
+    let amount = Decimal::from_str(value.trim())
+        .map_err(|_| ApiError::Validation(format!("{field} must be a decimal string")))?;
+    if amount < Decimal::ZERO || amount.scale() > 4 {
+        return Err(ApiError::Validation(format!(
+            "{field} must be non-negative with at most four decimal places"
+        )));
+    }
+    Ok(amount)
+}
+
+fn sha256_hex(value: &str) -> String {
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn evidence_tier_valid(value: &str) -> bool {
+    matches!(
+        value,
+        "signed_audited_trial_balance"
+            | "approved_opening_schedule"
+            | "fixed_asset_register"
+            | "other_supporting_evidence"
+    )
+}
+
+pub async fn create_opening_balance_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<OpeningBalanceImportInput>,
+) -> Result<Json<OpeningBalanceImportView>, ApiError> {
+    ensure_origin(&headers, &state.web_origin)?;
+    let actor = require_permission(&state, &headers, Some("gl:write")).await?;
+    if input.source_reference.trim().is_empty()
+        || input.source_reference.len() > 160
+        || input.evidence_reference.trim().is_empty()
+        || input.evidence_reference.len() > 500
+        || input.idempotency_key.trim().is_empty()
+        || input.idempotency_key.len() > 120
+        || !evidence_tier_valid(&input.evidence_tier)
+        || input.currency.trim().len() != 3
+        || input.accounts.is_empty()
+        || input.accounts.len() > 5000
+        || input.asset_opening_accumulated_depreciation.len() > 10000
+    {
+        return Err(ApiError::Validation(
+            "opening balance package metadata, evidence tier, currency and line counts are invalid".into(),
+        ));
+    }
+    let currency = input.currency.trim().to_ascii_uppercase();
+    if !currency.chars().all(|c| c.is_ascii_uppercase()) {
+        return Err(ApiError::Validation("currency must be a three-letter ISO code".into()));
+    }
+
+    let payload = serde_json::to_string(&json!({
+        "legal_entity_id": input.legal_entity_id,
+        "accounting_book_id": input.accounting_book_id,
+        "effective_date": input.effective_date,
+        "currency": currency,
+        "evidence_tier": input.evidence_tier,
+        "source_reference": input.source_reference.trim(),
+        "evidence_reference": input.evidence_reference.trim(),
+        "accounts": input.accounts.iter().map(|line| json!({
+            "account_id": line.account_id,
+            "debit_balance": line.debit_balance.trim(),
+            "credit_balance": line.credit_balance.trim()
+        })).collect::<Vec<_>>(),
+        "asset_opening_accumulated_depreciation": input.asset_opening_accumulated_depreciation.iter().map(|line| json!({
+            "asset_id": line.asset_id,
+            "account_id": line.account_id,
+            "accumulated_depreciation": line.accumulated_depreciation.trim()
+        })).collect::<Vec<_>>()
+    }))?;
+    let payload_hash = sha256_hex(&payload);
+    let mut tx = state.pool.begin().await?;
+    let book = sqlx::query(
+        "SELECT b.currency,b.legal_entity_id FROM accounting_books b          JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id          WHERE b.id=$1 AND b.legal_entity_id=$2 AND ue.user_id=$3 AND b.is_active",
+    )
+    .bind(input.accounting_book_id)
+    .bind(input.legal_entity_id)
+    .bind(actor.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let book_currency: String = book.get("currency");
+    if book_currency != currency {
+        return Err(ApiError::Validation(
+            "opening balance currency must match the accounting book currency; FX conversion is not supported".into(),
+        ));
+    }
+
+    if let Some(existing) = sqlx::query(
+        "SELECT id,source_payload_sha256 FROM opening_balance_imports          WHERE legal_entity_id=$1 AND idempotency_key=$2",
+    )
+    .bind(input.legal_entity_id)
+    .bind(input.idempotency_key.trim())
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        if existing.get::<String, _>("source_payload_sha256").trim() != payload_hash {
+            return Err(ApiError::Validation(
+                "opening balance idempotency key was reused with a different payload".into(),
+            ));
+        }
+        let id: Uuid = existing.get("id");
+        let view = load_opening_balance_view(&mut tx, id).await?;
+        tx.commit().await?;
+        return Ok(Json(view));
+    }
+
+    let mut seen_accounts = std::collections::HashSet::new();
+    for line in &input.accounts {
+        let debit = parse_opening_amount(&line.debit_balance, "debit_balance")?;
+        let credit = parse_opening_amount(&line.credit_balance, "credit_balance")?;
+        validate_source_balance(debit, credit)?;
+        if !seen_accounts.insert(line.account_id) {
+            return Err(ApiError::Validation("opening package contains a duplicate GL account".into()));
+        }
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM gl_accounts WHERE id=$1 AND legal_entity_id=$2 AND is_active)",
+        )
+        .bind(line.account_id)
+        .bind(input.legal_entity_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !valid {
+            return Err(ApiError::Validation("opening account must be active and belong to the selected entity".into()));
+        }
+    }
+
+    let import_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO opening_balance_imports(legal_entity_id,accounting_book_id,effective_date,currency,evidence_tier,source_reference,source_payload_sha256,evidence_reference,idempotency_key,created_by)          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id",
+    )
+    .bind(input.legal_entity_id)
+    .bind(input.accounting_book_id)
+    .bind(input.effective_date)
+    .bind(&currency)
+    .bind(&input.evidence_tier)
+    .bind(input.source_reference.trim())
+    .bind(&payload_hash)
+    .bind(input.evidence_reference.trim())
+    .bind(input.idempotency_key.trim())
+    .bind(actor.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    for line in &input.accounts {
+        sqlx::query(
+            "INSERT INTO opening_balance_accounts(import_id,legal_entity_id,accounting_book_id,effective_date,account_id,currency,debit_balance,credit_balance)              VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(import_id)
+        .bind(input.legal_entity_id)
+        .bind(input.accounting_book_id)
+        .bind(input.effective_date)
+        .bind(line.account_id)
+        .bind(&currency)
+        .bind(parse_opening_amount(&line.debit_balance, "debit_balance")?)
+        .bind(parse_opening_amount(&line.credit_balance, "credit_balance")?)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let mut seen_assets = std::collections::HashSet::new();
+    for line in &input.asset_opening_accumulated_depreciation {
+        let amount = parse_opening_amount(&line.accumulated_depreciation, "accumulated_depreciation")?;
+        if !seen_assets.insert(line.asset_id) {
+            return Err(ApiError::Validation("opening package contains duplicate asset opening depreciation rows".into()));
+        }
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM assets a JOIN asset_book_balances ab ON ab.asset_id=a.id              AND ab.accounting_book_id=$3 WHERE a.id=$1 AND a.legal_entity_id=$2)",
+        )
+        .bind(line.asset_id)
+        .bind(input.legal_entity_id)
+        .bind(input.accounting_book_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !valid {
+            return Err(ApiError::Validation("asset opening depreciation requires an asset assigned to the selected book".into()));
+        }
+        let mapped: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM asset_gl_mappings m WHERE m.accounting_book_id=$1              AND m.legal_entity_id=$2 AND m.event_type='depreciation' AND m.is_active              AND m.effective_from<=$3 AND m.accumulated_depreciation_account_id=$4              AND m.effective_from=(SELECT MAX(m2.effective_from) FROM asset_gl_mappings m2                WHERE m2.accounting_book_id=m.accounting_book_id AND m2.event_type='depreciation'                AND m2.is_active AND m2.effective_from<=$3))",
+        )
+        .bind(input.accounting_book_id)
+        .bind(input.legal_entity_id)
+        .bind(input.effective_date)
+        .bind(line.account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !mapped {
+            return Err(ApiError::Validation("asset opening accumulated depreciation account must be the effective mapped accumulated-depreciation account on the cut-off date".into()));
+        }
+        let account_valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM gl_accounts WHERE id=$1 AND legal_entity_id=$2 AND is_active)",
+        )
+        .bind(line.account_id)
+        .bind(input.legal_entity_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !account_valid {
+            return Err(ApiError::Validation("asset opening depreciation account is invalid".into()));
+        }
+        sqlx::query(
+            "INSERT INTO asset_opening_accumulated_depreciation(import_id,legal_entity_id,accounting_book_id,effective_date,asset_id,account_id,currency,accumulated_depreciation,source_reference,evidence_reference,source_payload_sha256)              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+        )
+        .bind(import_id)
+        .bind(input.legal_entity_id)
+        .bind(input.accounting_book_id)
+        .bind(input.effective_date)
+        .bind(line.asset_id)
+        .bind(line.account_id)
+        .bind(&currency)
+        .bind(amount)
+        .bind(input.source_reference.trim())
+        .bind(input.evidence_reference.trim())
+        .bind(&payload_hash)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let view = load_opening_balance_view(&mut tx, import_id).await?;
+    tx.commit().await?;
+    Ok(Json(view))
+}
+
+async fn load_opening_balance_view(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> Result<OpeningBalanceImportView, ApiError> {
+    let row = sqlx::query(
+        "SELECT id,legal_entity_id,accounting_book_id,effective_date,currency,evidence_tier,source_reference,status,created_at          FROM opening_balance_imports WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let account_line_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM opening_balance_accounts WHERE import_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let asset_line_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM asset_opening_accumulated_depreciation WHERE import_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(OpeningBalanceImportView {
+        id: row.get("id"),
+        legal_entity_id: row.get("legal_entity_id"),
+        accounting_book_id: row.get("accounting_book_id"),
+        effective_date: row.get("effective_date"),
+        currency: row.get::<String, _>("currency").trim().into(),
+        evidence_tier: row.get("evidence_tier"),
+        source_reference: row.get("source_reference"),
+        status: row.get("status"),
+        created_at: row.get("created_at"),
+        account_line_count,
+        asset_line_count,
+    })
+}
+
+pub async fn approve_opening_balance_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<OpeningBalanceImportView>, ApiError> {
+    ensure_origin(&headers, &state.web_origin)?;
+    let actor = require_permission(&state, &headers, Some("gl:opening_balance:approve")).await?;
+    let mut tx = state.pool.begin().await?;
+    let has_lines: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM opening_balance_accounts WHERE import_id=$1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !has_lines {
+        return Err(ApiError::Validation("opening package must contain at least one GL account balance before approval".into()));
+    }
+    let updated = sqlx::query(
+        "UPDATE opening_balance_imports SET status='approved',approved_by=$2,approved_at=NOW()          WHERE id=$1 AND status='pending' RETURNING id",
+    )
+    .bind(id)
+    .bind(actor.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if updated.is_none() {
+        return Err(ApiError::Validation("only pending opening balance packages can be approved".into()));
+    }
+    let view = load_opening_balance_view(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(view))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
