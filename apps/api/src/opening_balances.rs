@@ -174,7 +174,7 @@ pub async fn create_opening_balance_import(
             "account_id": line.account_id,
             "accumulated_depreciation": line.accumulated_depreciation.trim()
         })).collect::<Vec<_>>()
-    }))?;
+    })).map_err(|error| ApiError::Validation(format!("could not serialize opening balance evidence: {error}")))?;
     let payload_hash = sha256_hex(&payload);
     let mut tx = state.pool.begin().await?;
     let book = sqlx::query(
@@ -460,7 +460,7 @@ pub async fn import_closing_trial_balance(
             "debit_balance": line.debit_balance.trim(),
             "credit_balance": line.credit_balance.trim()
         })).collect::<Vec<_>>()
-    }))?;
+    })).map_err(|error| ApiError::Validation(format!("could not serialize closing trial balance: {error}")))?;
     let payload_hash = sha256_hex(&payload);
     let mut tx = state.pool.begin().await?;
     let scope = sqlx::query(
