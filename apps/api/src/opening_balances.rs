@@ -105,6 +105,8 @@ pub struct OpeningBalanceImportView {
     pub created_at: DateTime<Utc>,
     pub account_line_count: i64,
     pub asset_line_count: i64,
+    pub open_conflict_count: i64,
+    pub resolved_conflict_count: i64,
 }
 
 fn parse_opening_amount(value: &str, field: &str) -> Result<Decimal, ApiError> {
@@ -368,6 +370,18 @@ async fn load_opening_balance_view(
     .bind(id)
     .fetch_one(&mut **tx)
     .await?;
+    let open_conflict_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM opening_balance_evidence_conflicts WHERE import_id=$1 AND status='open'",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let resolved_conflict_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM opening_balance_evidence_conflicts WHERE import_id=$1 AND status='resolved'",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(OpeningBalanceImportView {
         id: row.get("id"),
         legal_entity_id: row.get("legal_entity_id"),
@@ -380,7 +394,216 @@ async fn load_opening_balance_view(
         created_at: row.get("created_at"),
         account_line_count,
         asset_line_count,
+        open_conflict_count,
+        resolved_conflict_count,
     })
+}
+
+
+#[derive(Debug, Deserialize)]
+pub struct OpeningEvidenceConflictInput {
+    pub account_id: Uuid,
+    pub candidate_evidence_tier: String,
+    pub candidate_source_reference: String,
+    pub candidate_evidence_reference: String,
+    pub candidate_debit_balance: String,
+    pub candidate_credit_balance: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveOpeningEvidenceConflictInput {
+    pub resolution: String,
+    pub resolution_note: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpeningEvidenceConflictView {
+    pub id: Uuid,
+    pub import_id: Uuid,
+    pub account_id: Uuid,
+    pub candidate_evidence_tier: String,
+    pub candidate_source_reference: String,
+    pub candidate_debit_balance: String,
+    pub candidate_credit_balance: String,
+    pub status: String,
+    pub resolution: Option<String>,
+    pub resolution_note: Option<String>,
+}
+
+async fn load_opening_evidence_conflict(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> Result<OpeningEvidenceConflictView, ApiError> {
+    let row = sqlx::query(
+        "SELECT id,import_id,account_id,candidate_evidence_tier,candidate_source_reference,          candidate_debit_balance,candidate_credit_balance,status,resolution,resolution_note          FROM opening_balance_evidence_conflicts WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(OpeningEvidenceConflictView {
+        id: row.get("id"),
+        import_id: row.get("import_id"),
+        account_id: row.get("account_id"),
+        candidate_evidence_tier: row.get("candidate_evidence_tier"),
+        candidate_source_reference: row.get("candidate_source_reference"),
+        candidate_debit_balance: row.get::<Decimal, _>("candidate_debit_balance").to_string(),
+        candidate_credit_balance: row.get::<Decimal, _>("candidate_credit_balance").to_string(),
+        status: row.get("status"),
+        resolution: row.get("resolution"),
+        resolution_note: row.get("resolution_note"),
+    })
+}
+
+pub async fn create_opening_balance_evidence_conflict(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(import_id): Path<Uuid>,
+    Json(input): Json<OpeningEvidenceConflictInput>,
+) -> Result<Json<OpeningEvidenceConflictView>, ApiError> {
+    ensure_origin(&headers, &state.web_origin)?;
+    let actor = require_permission(&state, &headers, Some("gl:write")).await?;
+    if !evidence_tier_valid(&input.candidate_evidence_tier)
+        || input.candidate_source_reference.trim().is_empty()
+        || input.candidate_source_reference.len() > 160
+        || input.candidate_evidence_reference.trim().is_empty()
+        || input.candidate_evidence_reference.len() > 500
+    {
+        return Err(ApiError::Validation("alternative evidence tier and source references are required".into()));
+    }
+    let debit = parse_opening_amount(&input.candidate_debit_balance, "candidate_debit_balance")?;
+    let credit = parse_opening_amount(&input.candidate_credit_balance, "candidate_credit_balance")?;
+    validate_source_balance(debit, credit)?;
+    let payload = serde_json::to_string(&json!({
+        "import_id": import_id,
+        "account_id": input.account_id,
+        "evidence_tier": input.candidate_evidence_tier,
+        "source_reference": input.candidate_source_reference.trim(),
+        "evidence_reference": input.candidate_evidence_reference.trim(),
+        "debit": debit.to_string(),
+        "credit": credit.to_string()
+    }))
+    .map_err(|error| ApiError::Validation(format!("could not serialize alternative evidence: {error}")))?;
+    let payload_hash = sha256_hex(&payload);
+    let mut tx = state.pool.begin().await?;
+    let package = sqlx::query(
+        "SELECT legal_entity_id,accounting_book_id,status FROM opening_balance_imports WHERE id=$1",
+    )
+    .bind(import_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let entity: Uuid = package.get("legal_entity_id");
+    if package.get::<String, _>("status") != "pending" {
+        return Err(ApiError::Validation("evidence conflicts can only be recorded against pending opening packages".into()));
+    }
+    let entity_access: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)",
+    )
+    .bind(actor.id)
+    .bind(entity)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !entity_access {
+        return Err(ApiError::NotFound);
+    }
+    let primary = sqlx::query(
+        "SELECT debit_balance,credit_balance FROM opening_balance_accounts WHERE import_id=$1 AND account_id=$2",
+    )
+    .bind(import_id)
+    .bind(input.account_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::Validation("conflict account must already have a primary package balance".into()))?;
+    let primary_debit: Decimal = primary.get("debit_balance");
+    let primary_credit: Decimal = primary.get("credit_balance");
+    if primary_debit == debit && primary_credit == credit {
+        return Err(ApiError::Validation("alternative evidence has the same account balance; record corroborating evidence outside the conflict workflow".into()));
+    }
+    let conflict_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO opening_balance_evidence_conflicts(import_id,legal_entity_id,accounting_book_id,account_id,candidate_evidence_tier,candidate_source_reference,candidate_evidence_reference,candidate_payload_sha256,candidate_debit_balance,candidate_credit_balance,created_by)          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id",
+    )
+    .bind(import_id)
+    .bind(entity)
+    .bind(package.get::<Uuid, _>("accounting_book_id"))
+    .bind(input.account_id)
+    .bind(&input.candidate_evidence_tier)
+    .bind(input.candidate_source_reference.trim())
+    .bind(input.candidate_evidence_reference.trim())
+    .bind(payload_hash)
+    .bind(debit)
+    .bind(credit)
+    .bind(actor.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let view = load_opening_evidence_conflict(&mut tx, conflict_id).await?;
+    tx.commit().await?;
+    Ok(Json(view))
+}
+
+pub async fn resolve_opening_balance_evidence_conflict(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conflict_id): Path<Uuid>,
+    Json(input): Json<ResolveOpeningEvidenceConflictInput>,
+) -> Result<Json<OpeningEvidenceConflictView>, ApiError> {
+    ensure_origin(&headers, &state.web_origin)?;
+    let actor = require_permission(&state, &headers, Some("gl:opening_balance:approve")).await?;
+    if !matches!(input.resolution.as_str(), "keep_package_evidence" | "use_candidate_evidence")
+        || input.resolution_note.trim().is_empty()
+        || input.resolution_note.len() > 500
+    {
+        return Err(ApiError::Validation("resolution must select package or alternative evidence and include a reason".into()));
+    }
+    let mut tx = state.pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT c.import_id,c.account_id,c.candidate_debit_balance,c.candidate_credit_balance,c.status,          i.legal_entity_id,i.status AS package_status FROM opening_balance_evidence_conflicts c          JOIN opening_balance_imports i ON i.id=c.import_id WHERE c.id=$1 FOR UPDATE OF c",
+    )
+    .bind(conflict_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let entity: Uuid = row.get("legal_entity_id");
+    let access: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_legal_entities WHERE user_id=$1 AND legal_entity_id=$2)",
+    )
+    .bind(actor.id)
+    .bind(entity)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !access {
+        return Err(ApiError::NotFound);
+    }
+    if row.get::<String, _>("status") != "open"
+        || row.get::<String, _>("package_status") != "pending"
+    {
+        return Err(ApiError::Validation("only open conflicts on pending packages can be resolved".into()));
+    }
+    if input.resolution == "use_candidate_evidence" {
+        let changed = sqlx::query(
+            "UPDATE opening_balance_accounts SET debit_balance=$3,credit_balance=$4              WHERE import_id=$1 AND account_id=$2",
+        )
+        .bind(row.get::<Uuid, _>("import_id"))
+        .bind(row.get::<Uuid, _>("account_id"))
+        .bind(row.get::<Decimal, _>("candidate_debit_balance"))
+        .bind(row.get::<Decimal, _>("candidate_credit_balance"))
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(ApiError::Validation("primary opening balance row is missing for this conflict".into()));
+        }
+    }
+    sqlx::query(
+        "UPDATE opening_balance_evidence_conflicts SET status='resolved',resolution=$2,resolution_note=$3,resolved_by=$4,resolved_at=NOW() WHERE id=$1",
+    )
+    .bind(conflict_id)
+    .bind(&input.resolution)
+    .bind(input.resolution_note.trim())
+    .bind(actor.id)
+    .execute(&mut *tx)
+    .await?;
+    let view = load_opening_evidence_conflict(&mut tx, conflict_id).await?;
+    tx.commit().await?;
+    Ok(Json(view))
 }
 
 pub async fn approve_opening_balance_import(
