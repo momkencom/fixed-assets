@@ -261,6 +261,59 @@ mod tests {
         assert_eq!(residual, Decimal::from_str("100.1250").unwrap());
         assert_eq!(status, "active");
     }
+    #[tokio::test]
+    async fn asset_mutations_reject_missing_and_untrusted_origins_before_auth_or_database_access() {
+        use axum::extract::Path;
+        use axum::Json;
+        use sqlx::postgres::PgPoolOptions;
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1/unused")
+            .unwrap();
+        let state = AppState {
+            pool,
+            cookie_secure: false,
+            web_origin: "https://app.example".into(),
+        };
+
+        for origin in [None, Some("https://evil.example")] {
+            let mut headers = HeaderMap::new();
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, origin.parse().unwrap());
+            }
+
+            let category = create_category(
+                State(state.clone()),
+                headers.clone(),
+                Json(CategoryInput {
+                    legal_entity_id: Uuid::new_v4(),
+                    code: "IT".into(),
+                    name: "IT Equipment".into(),
+                    default_useful_life_months: 48,
+                }),
+            )
+            .await;
+            assert!(matches!(category, Err(ApiError::Forbidden)));
+
+            let asset = create_asset(
+                State(state.clone()),
+                headers.clone(),
+                Json(sample()),
+            )
+            .await;
+            assert!(matches!(asset, Err(ApiError::Forbidden)));
+
+            let updated = update_asset(
+                State(state.clone()),
+                headers,
+                Path(Uuid::new_v4()),
+                Json(sample()),
+            )
+            .await;
+            assert!(matches!(updated, Err(ApiError::Forbidden)));
+        }
+    }
+
     #[test]
     fn rejects_residual_value_greater_than_cost() {
         let mut input = sample();
