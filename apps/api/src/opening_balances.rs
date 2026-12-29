@@ -1525,7 +1525,6 @@ mod reconciliation_tests {
             "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,accumulated_depreciation_account_id,depreciation_expense_account_id,effective_from,created_by)              VALUES($1,$2,'depreciation',$3,$4,'2024-12-31',$5)",
         ).bind(entity).bind(book).bind(accum).bind(expense).bind(user).execute(&pool).await.unwrap();
 
-
         sqlx::query(
             "INSERT INTO asset_gl_mappings(legal_entity_id,accounting_book_id,event_type,fixed_asset_account_id,offset_account_id,effective_from,created_by) VALUES($1,$2,'cost_adjustment',$3,$4,'2024-12-31',$5)",
         )
