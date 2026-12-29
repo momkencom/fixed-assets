@@ -1612,12 +1612,61 @@ mod database_tests {
         .0;
         assert_eq!(replay.id, created.id);
 
+        let conflict = create_opening_balance_evidence_conflict(
+            State(state.clone()),
+            headers.clone(),
+            Path(created.id),
+            Json(OpeningEvidenceConflictInput {
+                account_id: account,
+                candidate_evidence_tier: "signed_audited_trial_balance".into(),
+                candidate_source_reference: "AUDITED-TB-2024-REV1".into(),
+                candidate_evidence_reference: "vault://opening/tb-2024-revision".into(),
+                candidate_debit_balance: "110.00".into(),
+                candidate_credit_balance: "0".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(conflict.status, "open");
+        assert!(approve_opening_balance_import(
+            State(state.clone()),
+            headers.clone(),
+            Path(created.id)
+        )
+        .await
+        .is_err());
+
+        let resolved = resolve_opening_balance_evidence_conflict(
+            State(state.clone()),
+            headers.clone(),
+            Path(conflict.id),
+            Json(ResolveOpeningEvidenceConflictInput {
+                resolution: "use_candidate_evidence".into(),
+                resolution_note: "Controller verified the amended signed trial balance supersedes the initial extract.".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(resolved.status, "resolved");
         let approved =
             approve_opening_balance_import(State(state.clone()), headers.clone(), Path(created.id))
                 .await
                 .unwrap()
                 .0;
         assert_eq!(approved.status, "approved");
+        assert_eq!(approved.open_conflict_count, 0);
+        assert_eq!(approved.resolved_conflict_count, 1);
+        let selected_balance: Decimal = sqlx::query_scalar(
+            "SELECT debit_balance FROM opening_balance_accounts WHERE import_id=$1 AND account_id=$2",
+        )
+        .bind(created.id)
+        .bind(account)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(selected_balance, Decimal::from(110));
         assert!(sqlx::query(
             "UPDATE opening_balance_accounts SET debit_balance=101 WHERE import_id=$1",
         )
@@ -1648,6 +1697,14 @@ mod database_tests {
         .await
         .unwrap();
         assert_eq!(approval_actor, user);
+        let conflict_audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE object_type='opening_balance_evidence_conflicts' AND object_id=$1",
+        )
+        .bind(conflict.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(conflict_audit_count, 2);
 
         // A row belonging to an approved package must not be movable into a
         // pending package, which would otherwise bypass the append-only guard.
