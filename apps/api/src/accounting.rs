@@ -187,6 +187,7 @@ fn month_start(d: NaiveDate) -> NaiveDate {
 fn add_month(d: NaiveDate, n: u32) -> NaiveDate {
     d.checked_add_months(chrono::Months::new(n)).unwrap()
 }
+#[cfg(test)]
 fn schedule(c: &CalcInput) -> Vec<ScheduleLine> {
     let basis = c.acquisition_cost - c.residual_value;
     if basis <= Decimal::ZERO {
