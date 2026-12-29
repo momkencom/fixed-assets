@@ -602,7 +602,10 @@ mod prospective_lifecycle_tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].depreciation > Decimal::from(100));
         assert!(rows[0].depreciation < Decimal::from(120));
-        assert_eq!(rows[0].accumulated, Decimal::from(200) + rows[0].depreciation);
+        assert_eq!(
+            rows[0].accumulated,
+            Decimal::from(200) + rows[0].depreciation
+        );
     }
 
     #[test]
