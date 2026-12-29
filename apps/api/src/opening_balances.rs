@@ -379,7 +379,7 @@ pub async fn approve_opening_balance_import(
         return Err(ApiError::Validation("opening package must contain at least one GL account balance before approval".into()));
     }
     let updated = sqlx::query(
-        "UPDATE opening_balance_imports SET status='approved',approved_by=$2,approved_at=NOW()          WHERE id=$1 AND status='pending' RETURNING id",
+        "UPDATE opening_balance_imports SET status='approved',approved_by=$2,approved_at=NOW()          WHERE id=$1 AND status='pending' AND EXISTS(SELECT 1 FROM user_legal_entities ue          WHERE ue.user_id=$2 AND ue.legal_entity_id=opening_balance_imports.legal_entity_id) RETURNING id",
     )
     .bind(id)
     .bind(actor.id)
