@@ -114,7 +114,6 @@ pub async fn list_users(
     ))
 }
 
-
 #[cfg(test)]
 mod database_tests {
     use super::*;
@@ -132,11 +131,10 @@ mod database_tests {
         .await
         .unwrap();
 
-        let role_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM roles WHERE name='administrator'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='administrator'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
             .bind(actor_id)
             .bind(role_id)
