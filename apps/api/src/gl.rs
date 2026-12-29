@@ -1495,7 +1495,7 @@ mod database_tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(audit.len(), 2);
+        assert_eq!(audit.len(), 5);
         assert!(audit.iter().all(|event| event.actor_id == user));
         assert!(sqlx::query(
             "UPDATE audit_events SET action='tampered' WHERE object_type='journal_batches'"
