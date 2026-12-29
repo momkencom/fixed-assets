@@ -577,12 +577,16 @@ pub async fn export_journal(
             "journal export requires an open accounting period".into(),
         ));
     }
-    let totals=sqlx::query("SELECT COALESCE(SUM(debit),0) AS debit,COALESCE(SUM(credit),0) AS credit,COUNT(*)::int AS line_count,BOOL_AND(a.is_active) AS all_accounts_active FROM journal_lines l JOIN gl_accounts a ON a.id=l.account_id WHERE l.journal_batch_id=$1").bind(id).fetch_one(&mut *tx).await?;
+    let totals=sqlx::query("SELECT COALESCE(SUM(l.debit),0) AS debit,COALESCE(SUM(l.credit),0) AS credit,COUNT(*)::int AS line_count,BOOL_AND(a.is_active) AS all_accounts_active,BOOL_AND(l.currency=b.currency) AS currency_match FROM journal_lines l JOIN gl_accounts a ON a.id=l.account_id JOIN journal_batches b ON b.id=l.journal_batch_id WHERE l.journal_batch_id=$1").bind(id).fetch_one(&mut *tx).await?;
     let debit: Decimal = totals.get("debit");
     let credit: Decimal = totals.get("credit");
     let count: i32 = totals.get("line_count");
     let active: Option<bool> = totals.get("all_accounts_active");
-    if count == 0 || debit != credit || active != Some(true) {
+    let currency_match: Option<bool> = totals.get("currency_match");
+    let stored_debit:Decimal=batch.get("total_debit");
+    let stored_credit:Decimal=batch.get("total_credit");
+    let stored_count:i32=batch.get("line_count");
+    if count == 0 || debit != credit || active != Some(true) || currency_match != Some(true) || debit != stored_debit || credit != stored_credit || count != stored_count {
         return Err(ApiError::Validation("journal export blocked: lines, active account mappings and balanced debit/credit totals are required".into()));
     }
     let row=sqlx::query_as::<_,JournalBatch>("UPDATE journal_batches SET status='exported',exported_by=$2,exported_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,accounting_book_id,accounting_period_id,source_type,source_id,currency,status,total_debit,total_credit,line_count,created_at,exported_at").bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
@@ -948,8 +952,8 @@ pub async fn run_report(
             }
         }
         "asset_movements" => {
-            let result=sqlx::query("SELECT id,asset_id,effective_date,reason,source_reference,before_snapshot,after_snapshot FROM asset_lifecycle_events WHERE legal_entity_id=$1 AND event_type='transfer' AND status='posted' AND effective_date BETWEEN $2 AND $3 ORDER BY effective_date,id")
-    .bind(q.legal_entity_id).bind(q.from_date).bind(q.to_date).fetch_all(&s.pool).await?;
+            let result=sqlx::query("SELECT id,asset_id,effective_date,reason,source_reference,before_snapshot,after_snapshot FROM asset_lifecycle_events e WHERE e.legal_entity_id=$1 AND e.event_type='transfer' AND e.status='posted' AND e.effective_date BETWEEN $2 AND $3 AND EXISTS(SELECT 1 FROM asset_book_balances ab WHERE ab.asset_id=e.asset_id AND ab.accounting_book_id=$4) ORDER BY e.effective_date,e.id")
+    .bind(q.legal_entity_id).bind(q.from_date).bind(q.to_date).bind(q.accounting_book_id).fetch_all(&s.pool).await?;
             for r in result {
                 rows.push(json!({"event_id":r.get::<Uuid,_>("id"),"asset_id":r.get::<Uuid,_>("asset_id"),"effective_date":r.get::<NaiveDate,_>("effective_date"),"reason":r.get::<String,_>("reason"),"source_reference":r.get::<Option<String>,_>("source_reference"),"before":r.get::<Value,_>("before_snapshot"),"after":r.get::<Value,_>("after_snapshot")}));
             }
