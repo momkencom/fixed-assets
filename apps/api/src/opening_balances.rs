@@ -1704,6 +1704,16 @@ mod database_tests {
         .unwrap()
         .0;
         assert_eq!(conflict.status, "open");
+        let conflict_history = list_opening_balance_evidence_conflicts(
+            State(state.clone()),
+            headers.clone(),
+            Path(created.id),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(conflict_history.len(), 1);
+        assert_eq!(conflict_history[0].candidate_evidence_reference, "vault://opening/tb-2024-revision");
         assert!(approve_opening_balance_import(
             State(state.clone()),
             headers.clone(),
