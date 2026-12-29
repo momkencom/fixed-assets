@@ -1015,7 +1015,7 @@ pub async fn reconcile_opening_aware(
     }
 
     let opening_rows = sqlx::query(
-        "SELECT DISTINCT ON(oba.account_id) oba.account_id,oba.debit_balance-oba.credit_balance AS net_balance,          obi.id AS opening_import_id,obi.effective_date          FROM opening_balance_accounts oba JOIN opening_balance_imports obi ON obi.id=oba.import_id          WHERE obi.legal_entity_id=$1 AND obi.accounting_book_id=$2 AND obi.currency=$3          AND obi.status='approved' AND obi.effective_date<$4          ORDER BY oba.account_id,obi.effective_date DESC,obi.created_at DESC",
+        "SELECT DISTINCT ON(oba.account_id) oba.account_id,oba.debit_balance-oba.credit_balance AS net_balance,          obi.id AS opening_import_id,obi.effective_date,obi.source_reference          FROM opening_balance_accounts oba JOIN opening_balance_imports obi ON obi.id=oba.import_id          WHERE obi.legal_entity_id=$1 AND obi.accounting_book_id=$2 AND obi.currency=$3          AND obi.status='approved' AND obi.effective_date<$4          ORDER BY oba.account_id,obi.effective_date DESC,obi.created_at DESC",
     )
     .bind(entity)
     .bind(input.accounting_book_id)
@@ -1042,10 +1042,41 @@ pub async fn reconcile_opening_aware(
         opening_dates.insert(account, date);
         let opening_import: Uuid = row.get("opening_import_id");
         baseline_imports.insert(opening_import);
-        balances.insert(account, (
-            row.get("net_balance"),
-            vec![json!({"source_type":"opening_balance","source_id":opening_import,"effective_date":date})]
-        ));
+        let package_source: String = row.get("source_reference");
+        let conflict_rows = sqlx::query(
+            "SELECT id,candidate_source_reference,candidate_payload_sha256,resolution FROM opening_balance_evidence_conflicts WHERE import_id=$1 AND account_id=$2 AND status='resolved' ORDER BY created_at",
+        )
+        .bind(opening_import)
+        .bind(account)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut selected_source = package_source.clone();
+        let mut source_references = vec![json!({
+            "source_type": "opening_balance",
+            "source_id": opening_import,
+            "source_reference": package_source,
+            "effective_date": date
+        })];
+        for conflict in conflict_rows {
+            let resolution: String = conflict.get("resolution");
+            let candidate_reference: String = conflict.get("candidate_source_reference");
+            let selected = resolution == "use_candidate_evidence";
+            if selected {
+                selected_source = candidate_reference.clone();
+            }
+            source_references.push(json!({
+                "source_type": "opening_balance_evidence_conflict",
+                "source_id": conflict.get::<Uuid, _>("id"),
+                "source_reference": candidate_reference,
+                "payload_sha256": conflict.get::<String, _>("candidate_payload_sha256").trim(),
+                "resolution": resolution,
+                "selected": selected
+            }));
+        }
+        if let Some(primary) = source_references.first_mut() {
+            primary["source_reference"] = json!(selected_source);
+        }
+        balances.insert(account, (row.get("net_balance"), source_references));
     }
     for account in &mapped_accounts {
         if !opening_dates.contains_key(account) {
