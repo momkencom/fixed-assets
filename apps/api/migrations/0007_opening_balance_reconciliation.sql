@@ -67,6 +67,8 @@ CREATE TABLE opening_balance_accounts (
     ON DELETE RESTRICT,
   FOREIGN KEY (account_id, legal_entity_id)
     REFERENCES gl_accounts(id, legal_entity_id) ON DELETE RESTRICT,
+  FOREIGN KEY (import_id, account_id)
+    REFERENCES opening_balance_accounts(import_id, account_id) ON DELETE RESTRICT,
   UNIQUE (import_id, account_id),
   UNIQUE (legal_entity_id, accounting_book_id, account_id, effective_date, currency),
   CHECK (debit_balance = 0 OR credit_balance = 0)
