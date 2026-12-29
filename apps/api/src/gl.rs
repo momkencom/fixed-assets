@@ -449,8 +449,8 @@ pub async fn preview_journal(
         }
     } else if event_type == "reversal" {
         let original = reversal_of.ok_or(ApiError::Internal)?;
-        let original_batch=sqlx::query("SELECT id FROM journal_batches WHERE source_type='lifecycle_event' AND source_id=$1 AND accounting_book_id=$2")
-   .bind(original).bind(book).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::Validation("export or preview the original lifecycle journal before previewing its reversal".into()))?;
+        let original_batch=sqlx::query("SELECT id FROM journal_batches WHERE source_type='lifecycle_event' AND source_id=$1 AND accounting_book_id=$2 AND status='exported'")
+   .bind(original).bind(book).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::Validation("export the original lifecycle journal before previewing its reversal".into()))?;
         let original_id: Uuid = original_batch.get("id");
         let rows=sqlx::query("SELECT account_id,asset_id,debit,credit,description,dimensions FROM journal_lines WHERE journal_batch_id=$1 ORDER BY line_number").bind(original_id).fetch_all(&mut *tx).await?;
         for row in rows {
