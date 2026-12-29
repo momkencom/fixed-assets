@@ -1,0 +1,148 @@
+-- Approved opening-balance-aware reconciliation model (ADR-0001 / ADR-0002).
+-- Existing historical GL imports remain readable; new imports must declare their book,
+-- closing date and currency through the updated API contract.
+
+ALTER TABLE gl_balance_imports
+  ADD COLUMN balance_basis VARCHAR(32) NOT NULL DEFAULT 'period_end_closing_trial_balance'
+    CHECK (balance_basis = 'period_end_closing_trial_balance'),
+  ADD COLUMN accounting_book_id UUID,
+  ADD COLUMN closing_date DATE,
+  ADD COLUMN currency CHAR(3),
+  ADD COLUMN source_payload_sha256 CHAR(64);
+
+ALTER TABLE gl_balance_imports
+  ADD CONSTRAINT gl_balance_imports_book_entity_fk
+    FOREIGN KEY (accounting_book_id, legal_entity_id)
+    REFERENCES accounting_books(id, legal_entity_id) ON DELETE RESTRICT;
+
+CREATE INDEX gl_balance_imports_book_period_idx
+  ON gl_balance_imports(accounting_book_id, accounting_period_id, closing_date);
+
+CREATE TABLE opening_balance_imports (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  legal_entity_id UUID NOT NULL,
+  accounting_book_id UUID NOT NULL,
+  effective_date DATE NOT NULL,
+  currency CHAR(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+  evidence_tier VARCHAR(40) NOT NULL CHECK (evidence_tier IN (
+    'signed_audited_trial_balance',
+    'approved_opening_schedule',
+    'fixed_asset_register',
+    'other_supporting_evidence'
+  )),
+  source_reference VARCHAR(160) NOT NULL CHECK (length(trim(source_reference)) > 0),
+  source_payload_sha256 CHAR(64) NOT NULL CHECK (source_payload_sha256 ~ '^[0-9a-f]{64}$'),
+  evidence_reference VARCHAR(500) NOT NULL CHECK (length(trim(evidence_reference)) > 0),
+  idempotency_key VARCHAR(120) NOT NULL CHECK (length(trim(idempotency_key)) > 0),
+  status VARCHAR(16) NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'rejected', 'superseded')),
+  created_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  approved_by UUID REFERENCES users(id) ON DELETE RESTRICT,
+  approved_at TIMESTAMPTZ,
+  approval_note VARCHAR(500),
+  UNIQUE (legal_entity_id, idempotency_key),
+  UNIQUE (id, legal_entity_id, accounting_book_id, effective_date, currency),
+  FOREIGN KEY (accounting_book_id, legal_entity_id)
+    REFERENCES accounting_books(id, legal_entity_id) ON DELETE RESTRICT,
+  CHECK (
+    (status = 'approved' AND approved_by IS NOT NULL AND approved_at IS NOT NULL)
+    OR (status <> 'approved' AND approved_by IS NULL AND approved_at IS NULL)
+  )
+);
+
+CREATE TABLE opening_balance_accounts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  import_id UUID NOT NULL,
+  legal_entity_id UUID NOT NULL,
+  accounting_book_id UUID NOT NULL,
+  effective_date DATE NOT NULL,
+  account_id UUID NOT NULL,
+  currency CHAR(3) NOT NULL,
+  debit_balance NUMERIC(20,4) NOT NULL DEFAULT 0 CHECK (debit_balance >= 0),
+  credit_balance NUMERIC(20,4) NOT NULL DEFAULT 0 CHECK (credit_balance >= 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (import_id, legal_entity_id, accounting_book_id, effective_date, currency)
+    REFERENCES opening_balance_imports(id, legal_entity_id, accounting_book_id, effective_date, currency)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (account_id, legal_entity_id)
+    REFERENCES gl_accounts(id, legal_entity_id) ON DELETE RESTRICT,
+  UNIQUE (import_id, account_id),
+  UNIQUE (legal_entity_id, accounting_book_id, account_id, effective_date, currency),
+  CHECK (debit_balance = 0 OR credit_balance = 0)
+);
+
+CREATE TABLE asset_opening_accumulated_depreciation (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  import_id UUID NOT NULL,
+  legal_entity_id UUID NOT NULL,
+  accounting_book_id UUID NOT NULL,
+  effective_date DATE NOT NULL,
+  asset_id UUID NOT NULL,
+  account_id UUID NOT NULL,
+  currency CHAR(3) NOT NULL,
+  accumulated_depreciation NUMERIC(20,4) NOT NULL CHECK (accumulated_depreciation >= 0),
+  source_reference VARCHAR(160) NOT NULL CHECK (length(trim(source_reference)) > 0),
+  evidence_reference VARCHAR(500) NOT NULL CHECK (length(trim(evidence_reference)) > 0),
+  source_payload_sha256 CHAR(64) NOT NULL CHECK (source_payload_sha256 ~ '^[0-9a-f]{64}$'),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (import_id, legal_entity_id, accounting_book_id, effective_date, currency)
+    REFERENCES opening_balance_imports(id, legal_entity_id, accounting_book_id, effective_date, currency)
+    ON DELETE RESTRICT,
+  FOREIGN KEY (asset_id, legal_entity_id)
+    REFERENCES assets(id, legal_entity_id) ON DELETE RESTRICT,
+  FOREIGN KEY (account_id, legal_entity_id)
+    REFERENCES gl_accounts(id, legal_entity_id) ON DELETE RESTRICT,
+  UNIQUE (import_id, asset_id, accounting_book_id)
+);
+
+CREATE INDEX opening_balance_accounts_scope_idx
+  ON opening_balance_accounts(legal_entity_id, accounting_book_id, effective_date, account_id);
+CREATE INDEX asset_opening_accum_scope_idx
+  ON asset_opening_accumulated_depreciation(legal_entity_id, accounting_book_id, effective_date, asset_id);
+
+-- Pending packages may be corrected by replacing the package through a superseding
+-- import. Once approved, both the header and its evidence lines are immutable.
+CREATE FUNCTION prevent_approved_opening_balance_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE package_status VARCHAR(16);
+DECLARE package_id UUID;
+BEGIN
+  package_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.import_id ELSE NEW.import_id END;
+  SELECT status INTO package_status FROM opening_balance_imports WHERE id = package_id;
+  IF package_status = 'approved' THEN
+    RAISE EXCEPTION 'approved opening balance evidence is immutable';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION prevent_approved_opening_balance_header_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.status = 'approved' THEN
+    RAISE EXCEPTION 'approved opening balance package is immutable';
+  END IF;
+  IF OLD.status <> NEW.status AND NEW.status = 'approved'
+     AND (NEW.approved_by IS NULL OR NEW.approved_at IS NULL) THEN
+    RAISE EXCEPTION 'approval actor and timestamp are required';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER opening_balance_header_immutable
+  BEFORE UPDATE OR DELETE ON opening_balance_imports
+  FOR EACH ROW EXECUTE FUNCTION prevent_approved_opening_balance_header_mutation();
+CREATE TRIGGER opening_balance_accounts_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON opening_balance_accounts
+  FOR EACH ROW EXECUTE FUNCTION prevent_approved_opening_balance_mutation();
+CREATE TRIGGER asset_opening_accum_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON asset_opening_accumulated_depreciation
+  FOR EACH ROW EXECUTE FUNCTION prevent_approved_opening_balance_mutation();
+
+-- Approval evidence is part of the append-only audit trail.
+CREATE TRIGGER audit_opening_balance_imports
+  AFTER INSERT OR UPDATE ON opening_balance_imports
+  FOR EACH ROW EXECUTE FUNCTION capture_asset_audit_event();
