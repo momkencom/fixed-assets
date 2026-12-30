@@ -424,14 +424,24 @@ pub async fn preview_run(
     let mut lines = Vec::new();
     let mut total = Decimal::ZERO;
     for c in inputs {
-        let last_posted_end = c.last_posted_end.unwrap_or(NaiveDate::MIN);
-        let prior_entries = sqlx::query_as::<_,(Decimal,Decimal)>("SELECT COALESCE(SUM(le.cost_delta),0),COALESCE(SUM(le.accumulated_depreciation_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date < $3 AND e.effective_date > $4")
-            .bind(c.asset_id).bind(i.accounting_book_id).bind(scope.2).bind(last_posted_end)
-            .fetch_one(&mut *tx).await?;
-        let cost_at_start = c.acquisition_cost + prior_entries.0
-            + sqlx::query_scalar::<_,Decimal>("SELECT COALESCE(SUM(le.cost_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date <= $3")
-                .bind(c.asset_id).bind(i.accounting_book_id).bind(last_posted_end)
-                .fetch_one(&mut *tx).await?;
+        let prior_entries = sqlx::query_as::<_, (Decimal, Decimal)>(
+            "SELECT COALESCE(SUM(le.cost_delta),0),COALESCE(SUM(le.accumulated_depreciation_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date < $3 AND ($4::date IS NULL OR e.effective_date > $4)",
+        )
+        .bind(c.asset_id)
+        .bind(i.accounting_book_id)
+        .bind(scope.2)
+        .bind(c.last_posted_end)
+        .fetch_one(&mut *tx)
+        .await?;
+        let cost_before_last_posted_end = sqlx::query_scalar::<_, Decimal>(
+            "SELECT COALESCE(SUM(le.cost_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND $3::date IS NOT NULL AND e.effective_date <= $3",
+        )
+        .bind(c.asset_id)
+        .bind(i.accounting_book_id)
+        .bind(c.last_posted_end)
+        .fetch_one(&mut *tx)
+        .await?;
+        let cost_at_start = c.acquisition_cost + prior_entries.0 + cost_before_last_posted_end;
         let opening = c.posted_accumulated + prior_entries.1;
         let adjustments = sqlx::query_as::<_,LifecycleAdjustment>("SELECT e.id,e.effective_date,e.event_type,e.disposal_percent,e.reversal_of,le.cost_delta,le.accumulated_depreciation_delta FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date >= $3 AND e.effective_date <= $4 ORDER BY e.effective_date,e.created_at")
             .bind(c.asset_id).bind(i.accounting_book_id).bind(scope.2).bind(scope.3)
