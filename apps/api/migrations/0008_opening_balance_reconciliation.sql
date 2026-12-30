@@ -237,7 +237,7 @@ ALTER TABLE opening_aware_reconciliation_runs
     REFERENCES user_legal_entities(user_id, legal_entity_id) ON DELETE RESTRICT;
 
 CREATE FUNCTION audit_opening_aware_reconciliation_run() RETURNS trigger
-LANGUAGE plpgsql AS $
+LANGUAGE plpgsql AS $audit$
 BEGIN
   INSERT INTO audit_events(
     legal_entity_id, actor_id, action, object_type, object_id,
@@ -250,7 +250,7 @@ BEGIN
   );
   RETURN NEW;
 END;
-$;
+$audit$;
 
 CREATE TRIGGER audit_opening_aware_reconciliation_runs
   AFTER INSERT ON opening_aware_reconciliation_runs
