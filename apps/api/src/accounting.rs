@@ -890,6 +890,28 @@ mod lifecycle_depreciation_integration_tests {
         .await
         .unwrap();
 
+        let stale_run: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,status,currency,total_depreciation,asset_count,snapshot,created_by) VALUES($1,$2,$3,'stale-before-lifecycle','previewed','YER',100,1,'{}',$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(current_period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO depreciation_run_lines(run_id,accounting_book_id,legal_entity_id,asset_id,policy_id,period_start,period_end,opening_accumulated_depreciation,depreciation_amount,closing_accumulated_depreciation,calculation_snapshot) VALUES($1,$2,$3,$4,$5,'2025-03-01','2025-03-31',200,100,300,'{}')",
+        )
+        .bind(stale_run)
+        .bind(book)
+        .bind(entity)
+        .bind(asset)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .unwrap();
+
         let event: Uuid = sqlx::query_scalar(
             "INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by,posted_by,posted_at) VALUES($1,$2,'capitalization',$3,'2025-03-16','draft','cap-mid-period','approved component upgrade',250,'{}','{}',$4,NULL,NULL) RETURNING id",
         )
@@ -941,9 +963,23 @@ mod lifecycle_depreciation_integration_tests {
         );
         headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
 
+        let stale_post = post_run(
+            State(state.clone()),
+            headers.clone(),
+            Path(stale_run),
+            Json(PostInput {
+                idempotency_key: "stale-before-lifecycle".into(),
+            }),
+        )
+        .await;
+        assert!(
+            stale_post.is_err(),
+            "a preview must be rejected if a cost-affecting lifecycle event was posted after it was created"
+        );
+
         let preview = preview_run(
             State(state.clone()),
-            headers,
+            headers.clone(),
             Json(PreviewInput {
                 accounting_book_id: book,
                 accounting_period_id: current_period,
@@ -973,6 +1009,18 @@ mod lifecycle_depreciation_integration_tests {
             line.get::<Decimal, _>("closing_accumulated_depreciation"),
             Decimal::from(200) + depreciation
         );
+
+        let posted_fresh_preview = post_run(
+            State(state),
+            headers,
+            Path(preview.run_id),
+            Json(PostInput {
+                idempotency_key: "march-lifecycle-preview".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(posted_fresh_preview.0["status"], "posted");
     }
 }
 
