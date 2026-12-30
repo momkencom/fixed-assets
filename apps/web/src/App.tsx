@@ -185,7 +185,16 @@ export default function App() {
         </section>
       ) : (
         <section className="dashboard">
-          <div className="welcome">
+          <aside className="workspace-sidebar" aria-label={t("التنقل الرئيسي","Main navigation")}>
+            <div className="sidebar-caption">{t("مساحة العمل","WORKSPACE")}</div>
+            <a href="#overview" className="nav-link"><Building2 size={17}/>{t("نظرة عامة","Overview")}</a>
+            {can("assets:read") && <a href="#assets" className="nav-link"><Package size={17}/>{t("سجل الأصول","Asset register")}</a>}
+            {can("accounting:read") && <a href="#accounting" className="nav-link"><CalendarDays size={17}/>{t("المحاسبة والإهلاك","Accounting & depreciation")}</a>}
+            {can("lifecycle:read") && <a href="#lifecycle" className="nav-link"><ShieldCheck size={17}/>{t("دورة حياة الأصل","Asset lifecycle")}</a>}
+            {(can("organization:write") || can("users:write") || can("periods:write")) && <a href="#administration" className="nav-link"><Users size={17}/>{t("الإدارة","Administration")}</a>}
+            <div className="sidebar-footer"><span className="online-dot"/>{t("اتصال آمن","Secure session")}</div>
+          </aside>
+          <div className="welcome" id="overview">
             <div><span className="eyebrow">{t("مساحة العمل", "WORKSPACE")}</span><h1>{t("مرحباً، ", "Welcome, ")}{user.username}</h1><p>{t("تم تسجيل الدخول بنجاح إلى منظومة الأصول.", "You are signed in to the fixed-assets workspace.")}</p></div>
             <button className="secondary-button" onClick={() => void signOut()}><LogOut size={16} />{t("تسجيل الخروج", "Sign out")}</button>
           </div>
@@ -197,7 +206,7 @@ export default function App() {
             <article><CalendarDays /><h3>{t("الفترات المحاسبية", "Accounting periods")}</h3><p>{t("إدارة فتح وإغلاق الفترات", "Manage period opening and closing")}</p></article>
           </div>
 
-          <div className="admin-grid">
+          <div className="admin-grid" id="administration">
             {can("organization:write") && (
               <form className="admin-card" onSubmit={e => submitAction(e, async () => {
                 await request<Entity>("/api/admin/legal-entities", { method: "POST", body: JSON.stringify({ code: entityCode, name: entityName, functional_currency: currency }) });
@@ -264,7 +273,7 @@ export default function App() {
 
 
           {can("assets:read") && (
-            <section className="asset-workspace">
+            <section className="asset-workspace" id="assets">
               <div className="section-heading"><div><span className="eyebrow">{t("إدارة الأصول", "ASSET MANAGEMENT")}</span><h2><Package size={20} />{t("سجل الأصول الثابتة", "Fixed asset register")}</h2></div></div>
               {can("assets:write") && (
                 <form className="asset-form" onSubmit={e => submitAction(e, async () => {
