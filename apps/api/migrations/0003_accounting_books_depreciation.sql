@@ -76,6 +76,10 @@ CREATE TABLE depreciation_run_lines (
  UNIQUE(run_id,asset_id)
 );
 CREATE INDEX depreciation_runs_period_idx ON depreciation_runs(accounting_book_id,accounting_period_id,status);
+-- A book may have only one posted depreciation run per accounting period.
+CREATE UNIQUE INDEX depreciation_runs_one_posted_per_period_idx
+ ON depreciation_runs(accounting_book_id, accounting_period_id)
+ WHERE status = 'posted';
 INSERT INTO permissions(name,description) VALUES
  ('accounting:read','View accounting books and depreciation'),
  ('accounting:write','Manage accounting books and depreciation runs')
@@ -134,23 +138,33 @@ BEFORE UPDATE OR DELETE ON depreciation_runs
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_run_mutation();
 
 CREATE FUNCTION prevent_posted_depreciation_line_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql AS $fn$
 DECLARE parent_status VARCHAR(16);
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    SELECT status INTO parent_status FROM depreciation_runs WHERE id = OLD.run_id;
-  ELSE
-    SELECT status INTO parent_status FROM depreciation_runs WHERE id = NEW.run_id;
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    SELECT status INTO parent_status
+    FROM depreciation_runs
+    WHERE id = OLD.run_id;
+    IF parent_status = 'posted' THEN
+      RAISE EXCEPTION 'lines of posted depreciation runs are immutable';
+    END IF;
   END IF;
-  IF parent_status = 'posted' THEN
-    RAISE EXCEPTION 'lines of posted depreciation runs are immutable';
+
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    SELECT status INTO parent_status
+    FROM depreciation_runs
+    WHERE id = NEW.run_id;
+    IF parent_status = 'posted' THEN
+      RAISE EXCEPTION 'lines of posted depreciation runs are immutable';
+    END IF;
   END IF;
+
   IF TG_OP = 'DELETE' THEN
     RETURN OLD;
   END IF;
   RETURN NEW;
 END;
-$$;
+$fn$;
 CREATE TRIGGER depreciation_run_lines_immutable_after_post
 BEFORE INSERT OR UPDATE OR DELETE ON depreciation_run_lines
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_depreciation_line_mutation();
@@ -169,32 +183,36 @@ FOR EACH ROW EXECUTE FUNCTION prevent_depreciation_policy_mutation();
 
 -- Once a book has posted depreciation for an asset, its historical basis is frozen.
 CREATE FUNCTION prevent_posted_asset_book_balance_mutation() RETURNS trigger
-LANGUAGE plpgsql AS $$
-DECLARE target_book UUID;
-DECLARE target_asset UUID;
+LANGUAGE plpgsql AS $fn$
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    target_book := OLD.accounting_book_id;
-    target_asset := OLD.asset_id;
-  ELSE
-    target_book := NEW.accounting_book_id;
-    target_asset := NEW.asset_id;
-  END IF;
-  IF EXISTS (
+  -- On UPDATE, protect both the historical row and its destination. Otherwise
+  -- a locked balance could be moved to another asset/book to evade the lock.
+  IF TG_OP IN ('UPDATE', 'DELETE') AND EXISTS (
     SELECT 1 FROM depreciation_runs r
     JOIN depreciation_run_lines l ON l.run_id = r.id
-    WHERE r.accounting_book_id = target_book
-      AND l.asset_id = target_asset
+    WHERE r.accounting_book_id = OLD.accounting_book_id
+      AND l.asset_id = OLD.asset_id
       AND r.status = 'posted'
   ) THEN
     RAISE EXCEPTION 'asset book balance is locked by posted depreciation';
   END IF;
+
+  IF TG_OP = 'UPDATE' AND EXISTS (
+    SELECT 1 FROM depreciation_runs r
+    JOIN depreciation_run_lines l ON l.run_id = r.id
+    WHERE r.accounting_book_id = NEW.accounting_book_id
+      AND l.asset_id = NEW.asset_id
+      AND r.status = 'posted'
+  ) THEN
+    RAISE EXCEPTION 'asset book balance is locked by posted depreciation';
+  END IF;
+
   IF TG_OP = 'DELETE' THEN
     RETURN OLD;
   END IF;
   RETURN NEW;
 END;
-$$;
+$fn$;
 CREATE TRIGGER asset_book_balances_locked_after_post
 BEFORE UPDATE OR DELETE ON asset_book_balances
 FOR EACH ROW EXECUTE FUNCTION prevent_posted_asset_book_balance_mutation();
