@@ -76,6 +76,10 @@ CREATE TABLE depreciation_run_lines (
  UNIQUE(run_id,asset_id)
 );
 CREATE INDEX depreciation_runs_period_idx ON depreciation_runs(accounting_book_id,accounting_period_id,status);
+-- A book may have only one posted depreciation run per accounting period.
+CREATE UNIQUE INDEX depreciation_runs_one_posted_per_period_idx
+ ON depreciation_runs(accounting_book_id, accounting_period_id)
+ WHERE status = 'posted';
 INSERT INTO permissions(name,description) VALUES
  ('accounting:read','View accounting books and depreciation'),
  ('accounting:write','Manage accounting books and depreciation runs')
