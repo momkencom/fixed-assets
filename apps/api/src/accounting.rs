@@ -1500,7 +1500,7 @@ mod posting_database_tests {
                 .unwrap();
 
         for version in [1, 2] {
-            create_policy(
+            let policy = create_policy(
                 State(state.clone()),
                 headers.clone(),
                 Path(book_id),
@@ -1513,6 +1513,7 @@ mod posting_database_tests {
             )
             .await
             .unwrap();
+            assert_eq!(policy.0.version, version);
         }
 
         let listed = list_policies(State(state), headers, Path(book_id))
