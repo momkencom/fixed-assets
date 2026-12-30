@@ -485,7 +485,7 @@ mod posting_database_tests {
     use sha2::{Digest, Sha256};
     use sqlx::PgPool;
 
-    async fn posting_fixture(pool: PgPool) -> (AppState, HeaderMap, Uuid, Uuid) {
+    async fn posting_fixture(pool: PgPool) -> (AppState, HeaderMap, Uuid, Uuid, Uuid) {
         let user: Uuid = sqlx::query_scalar(
             "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
         )
@@ -528,12 +528,12 @@ mod posting_database_tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, format!("momken_session={token}").parse().unwrap());
         headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
-        (AppState { pool, cookie_secure: false, web_origin: "https://app.example".into() }, headers, run_a, run_b)
+        (AppState { pool, cookie_secure: false, web_origin: "https://app.example".into() }, headers, run_a, run_b, period)
     }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn only_one_distinct_depreciation_run_can_post_for_a_book_period(pool: PgPool) {
-        let (state, headers, first, second) = posting_fixture(pool).await;
+        let (state, headers, first, second, _period) = posting_fixture(pool).await;
         let posted = post_run(
             State(state.clone()), headers.clone(), Path(first),
             Json(PostInput { idempotency_key: "key-A".into() }),
@@ -555,11 +555,26 @@ mod posting_database_tests {
             "SELECT COUNT(*) FROM depreciation_runs WHERE accounting_book_id=(SELECT accounting_book_id FROM depreciation_runs WHERE id=$1) AND accounting_period_id=(SELECT accounting_period_id FROM depreciation_runs WHERE id=$1) AND status='posted'",
         ).bind(first).fetch_one(&state.pool).await.unwrap();
         assert_eq!(posted_count, 1);
+        let immutable = sqlx::query("UPDATE depreciation_runs SET snapshot='{\"tampered\":true}' WHERE id=$1")
+            .bind(first).execute(&state.pool).await;
+        assert!(immutable.is_err(), "posted run evidence must be immutable");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn posting_rejects_a_closed_accounting_period(pool: PgPool) {
+        let (state, headers, first, _second, period) = posting_fixture(pool).await;
+        sqlx::query("UPDATE accounting_periods SET status='closed' WHERE id=$1")
+            .bind(period).execute(&state.pool).await.unwrap();
+        let result = post_run(
+            State(state), headers, Path(first),
+            Json(PostInput { idempotency_key: "key-A".into() }),
+        ).await;
+        assert!(result.is_err(), "closed periods must reject depreciation posting");
     }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn concurrent_distinct_depreciation_posts_serialize_to_one_success(pool: PgPool) {
-        let (state, headers, first, second) = posting_fixture(pool).await;
+        let (state, headers, first, second, _period) = posting_fixture(pool).await;
         let (a, b) = tokio::join!(
             post_run(State(state.clone()), headers.clone(), Path(first), Json(PostInput { idempotency_key: "key-A".into() })),
             post_run(State(state.clone()), headers, Path(second), Json(PostInput { idempotency_key: "key-B".into() })),
