@@ -640,7 +640,7 @@ mod posting_database_tests {
         assert_eq!(posted_count, 1);
 
         let immutable = sqlx::query(
-            "UPDATE depreciation_runs SET snapshot='{\\"tampered\\":true}' WHERE id=$1",
+            "            "UPDATE depreciation_runs SET snapshot='null'::jsonb WHERE id=$1",
         )
         .bind(first)
         .execute(&state.pool)
