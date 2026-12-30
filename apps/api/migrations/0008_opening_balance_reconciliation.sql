@@ -231,6 +231,31 @@ CREATE TABLE opening_aware_reconciliation_runs (
   UNIQUE (accounting_book_id, accounting_period_id, gl_import_id)
 );
 
+ALTER TABLE opening_aware_reconciliation_runs
+  ADD CONSTRAINT opening_aware_reconciliation_creator_entity_fk
+    FOREIGN KEY(created_by, legal_entity_id)
+    REFERENCES user_legal_entities(user_id, legal_entity_id) ON DELETE RESTRICT;
+
+CREATE FUNCTION audit_opening_aware_reconciliation_run() RETURNS trigger
+LANGUAGE plpgsql AS $
+BEGIN
+  INSERT INTO audit_events(
+    legal_entity_id, actor_id, action, object_type, object_id,
+    effective_date, correlation_reference, before_snapshot, after_snapshot
+  ) VALUES (
+    NEW.legal_entity_id, NEW.created_by, 'created',
+    'opening_aware_reconciliation_runs', NEW.id,
+    NEW.baseline_effective_date, NEW.gl_import_id::text,
+    '{}'::jsonb, to_jsonb(NEW)
+  );
+  RETURN NEW;
+END;
+$;
+
+CREATE TRIGGER audit_opening_aware_reconciliation_runs
+  AFTER INSERT ON opening_aware_reconciliation_runs
+  FOR EACH ROW EXECUTE FUNCTION audit_opening_aware_reconciliation_run();
+
 CREATE FUNCTION prevent_opening_aware_reconciliation_mutation() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
