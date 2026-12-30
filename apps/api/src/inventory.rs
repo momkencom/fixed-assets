@@ -747,7 +747,11 @@ mod database_tests {
         let moved_branch: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'REMOTE','Remote Office') RETURNING id")
             .bind(entity).fetch_one(&state.pool).await.unwrap();
         sqlx::query("UPDATE assets SET branch_id=$1 WHERE id=$2")
-            .bind(moved_branch).bind(asset).execute(&state.pool).await.unwrap();
+            .bind(moved_branch)
+            .bind(asset)
+            .execute(&state.pool)
+            .await
+            .unwrap();
 
         let unknown = capture_scan(
             State(state.clone()),
@@ -838,9 +842,14 @@ mod database_tests {
                 .unwrap()
                 .0;
         assert_eq!(discrepancies.len(), 2);
-        assert!(discrepancies.iter().any(|d| d.discrepancy_type == "missing"));
+        assert!(discrepancies
+            .iter()
+            .any(|d| d.discrepancy_type == "missing"));
         assert!(discrepancies.iter().any(|d| d.discrepancy_type == "moved"));
-        let missing = discrepancies.iter().find(|d| d.discrepancy_type == "missing").unwrap();
+        let missing = discrepancies
+            .iter()
+            .find(|d| d.discrepancy_type == "missing")
+            .unwrap();
         let resolved = resolve_discrepancy(
             State(state.clone()),
             headers.clone(),
@@ -859,10 +868,11 @@ mod database_tests {
             .await
             .unwrap()
             .0;
-        assert!(after.iter().any(|d| d.id == missing.id && d.status == "resolved"));
+        assert!(after
+            .iter()
+            .any(|d| d.id == missing.id && d.status == "resolved"));
     }
 }
-
 
 #[cfg(test)]
 mod entity_integrity_tests {
@@ -888,25 +898,33 @@ mod entity_integrity_tests {
         let entity_a: Uuid = sqlx::query_scalar(
             "INSERT INTO legal_entities(code,name) VALUES($1,'Scope A') RETURNING id",
         )
-        .bind(format!("SCOPEA{}", &Uuid::new_v4().simple().to_string()[..14]))
+        .bind(format!(
+            "SCOPEA{}",
+            &Uuid::new_v4().simple().to_string()[..14]
+        ))
         .fetch_one(&pool)
         .await
         .unwrap();
         let entity_b: Uuid = sqlx::query_scalar(
             "INSERT INTO legal_entities(code,name) VALUES($1,'Scope B') RETURNING id",
         )
-        .bind(format!("SCOPEB{}", &Uuid::new_v4().simple().to_string()[..14]))
+        .bind(format!(
+            "SCOPEB{}",
+            &Uuid::new_v4().simple().to_string()[..14]
+        ))
         .fetch_one(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2),($3,$4)")
-            .bind(user_a)
-            .bind(entity_a)
-            .bind(user_b)
-            .bind(entity_b)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2),($3,$4)",
+        )
+        .bind(user_a)
+        .bind(entity_a)
+        .bind(user_b)
+        .bind(entity_b)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let branch_a: Uuid = sqlx::query_scalar(
             "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
@@ -1069,7 +1087,6 @@ mod entity_integrity_tests {
     }
 }
 
-
 #[cfg(test)]
 mod origin_security_tests {
     use super::*;
@@ -1130,12 +1147,9 @@ mod origin_security_tests {
             )
             .await,
         );
-        assert_forbidden(start_campaign(
-            State(state.clone()),
-            missing.clone(),
-            Path(Uuid::nil()),
-        )
-        .await);
+        assert_forbidden(
+            start_campaign(State(state.clone()), missing.clone(), Path(Uuid::nil())).await,
+        );
         assert_forbidden(
             capture_scan(
                 State(state.clone()),
@@ -1152,12 +1166,9 @@ mod origin_security_tests {
             )
             .await,
         );
-        assert_forbidden(complete_campaign(
-            State(state.clone()),
-            missing.clone(),
-            Path(Uuid::nil()),
-        )
-        .await);
+        assert_forbidden(
+            complete_campaign(State(state.clone()), missing.clone(), Path(Uuid::nil())).await,
+        );
         assert_forbidden(
             resolve_discrepancy(
                 State(state.clone()),
