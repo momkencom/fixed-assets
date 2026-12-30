@@ -477,7 +477,6 @@ mod daily_tests {
     }
 }
 
-
 #[cfg(test)]
 mod posting_database_tests {
     use super::*;
@@ -639,12 +638,11 @@ mod posting_database_tests {
         .unwrap();
         assert_eq!(posted_count, 1);
 
-        let immutable = sqlx::query(
-            r#"UPDATE depreciation_runs SET snapshot='null'::jsonb WHERE id=$1"#,
-        )
-        .bind(first)
-        .execute(&state.pool)
-        .await;
+        let immutable =
+            sqlx::query(r#"UPDATE depreciation_runs SET snapshot='null'::jsonb WHERE id=$1"#)
+                .bind(first)
+                .execute(&state.pool)
+                .await;
         assert!(immutable.is_err(), "posted run evidence must be immutable");
     }
 
