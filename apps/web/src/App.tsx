@@ -7,7 +7,7 @@ type Entity = { id: string; code: string; name: string; functional_currency: str
 type Branch = { id: string; legal_entity_id: string; code: string; name: string };
 type Period = { id: string; legal_entity_id: string; code: string; starts_on: string; ends_on: string; status: string };
 type AssetCategory = { id: string; legal_entity_id: string; code: string; name: string; default_useful_life_months: number };
-type Asset = { id: string; asset_tag: string; name: string; category_code: string; serial_number: string | null; acquisition_cost: string; status: string; useful_life_months: number };
+type Asset = { id: string; asset_tag: string; name: string; category_code: string; serial_number: string | null; acquisition_cost: string; residual_value: string; in_service_date: string; status: string; useful_life_months: number };
 type ImportPreview = { batch_id: string; total_rows: number; accepted_rows: number; rejected_rows: number; rows: { row_number: number; status: string; errors: string[]; asset_tag: string | null; name: string | null }[] };
 const api = import.meta.env.VITE_API_URL ?? "";
 
