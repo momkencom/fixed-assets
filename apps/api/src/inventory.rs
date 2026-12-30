@@ -214,8 +214,8 @@ pub async fn start_campaign(
     let category: Option<Uuid> = campaign.get("category_id");
     sqlx::query("INSERT INTO inventory_campaign_expected_assets(campaign_id,legal_entity_id,asset_id,expected_branch_id,expected_location_id,expected_custodian_user_id) SELECT $1,a.legal_entity_id,a.id,a.branch_id,a.location_id,(SELECT ce.custodian_user_id FROM asset_custody_events ce WHERE ce.asset_id=a.id AND ce.effective_date<=CURRENT_DATE ORDER BY ce.effective_date DESC,ce.recorded_at DESC LIMIT 1) FROM assets a WHERE a.legal_entity_id=$2 AND a.branch_id=$3 AND ($4::uuid IS NULL OR a.location_id=$4) AND ($5::uuid IS NULL OR a.category_id=$5)")
         .bind(id).bind(entity).bind(branch).bind(location).bind(category).execute(&mut *tx).await?;
-    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='active',started_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at")
-        .bind(id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='active',started_at=NOW(),started_by=$2 WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at")
+        .bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(row))
 }
@@ -398,7 +398,7 @@ pub async fn complete_campaign(
             }
         }
     }
-    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='completed',completed_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at").bind(id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='completed',completed_at=NOW(),completed_by=$2 WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at").bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(row))
 }
@@ -826,6 +826,14 @@ mod database_tests {
             .unwrap()
             .0;
         assert_eq!(completed.status, "completed");
+        let campaign_audit_actors: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT actor_id FROM audit_events WHERE object_type='inventory_campaigns' AND object_id=$1 AND action='status_changed' ORDER BY occurred_at",
+        )
+        .bind(campaign.id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(campaign_audit_actors, vec![user, user]);
         let replay_after_completion = capture_scan(
             State(state.clone()),
             headers.clone(),
