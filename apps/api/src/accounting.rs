@@ -573,6 +573,70 @@ mod posting_database_tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
+    async fn asset_assignment_and_preview_are_idempotent_for_the_same_key(pool: PgPool) {
+        let (state, headers, run_id, _other_run, period_id) = posting_fixture(pool).await;
+        let (entity_id, book_id, user_id): (Uuid, Uuid, Uuid) = sqlx::query_as(
+            "SELECT r.legal_entity_id,r.accounting_book_id,ue.user_id FROM depreciation_runs r JOIN user_legal_entities ue ON ue.legal_entity_id=r.legal_entity_id WHERE r.id=$1 LIMIT 1",
+        )
+        .bind(run_id).fetch_one(&state.pool).await.unwrap();
+
+        let branch_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        )
+        .bind(entity_id).fetch_one(&state.pool).await.unwrap();
+        let category_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'EQUIP','Equipment',12) RETURNING id",
+        )
+        .bind(entity_id).fetch_one(&state.pool).await.unwrap();
+        let asset_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'DEP-001','Test equipment','2025-01-01','2025-01-01',1200,0,12,$4) RETURNING id",
+        )
+        .bind(entity_id).bind(category_id).bind(branch_id).bind(user_id)
+        .fetch_one(&state.pool).await.unwrap();
+
+        let policy = create_policy(
+            State(state.clone()), headers.clone(), Path(book_id),
+            Json(PolicyInput {
+                version: 1,
+                convention: Some("full_month".into()),
+                rounding_scale: Some(2),
+                effective_from: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            }),
+        ).await.unwrap();
+        let assigned = assign_asset(
+            State(state.clone()), headers.clone(), Path(book_id),
+            Json(BalanceInput {
+                asset_id,
+                policy_id: policy.0.id,
+                acquisition_cost: "1200".into(),
+                residual_value: "0".into(),
+                useful_life_months: 12,
+                in_service_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            }),
+        ).await.unwrap();
+        assert_eq!(assigned.0.asset_id, asset_id);
+
+        let input = PreviewInput {
+            accounting_book_id: book_id,
+            accounting_period_id: period_id,
+            idempotency_key: "preview-2025".into(),
+        };
+        let first = preview_run(State(state.clone()), headers.clone(), Json(input)).await.unwrap();
+        let second = preview_run(
+            State(state.clone()), headers,
+            Json(PreviewInput {
+                accounting_book_id: book_id,
+                accounting_period_id: period_id,
+                idempotency_key: "preview-2025".into(),
+            }),
+        ).await.unwrap();
+        assert_eq!(first.0.run_id, second.0.run_id);
+        assert_eq!(first.0.status, "previewed");
+        assert_eq!(first.0.asset_count, 1);
+        assert_eq!(first.0.total_depreciation, Decimal::from(1200));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
     async fn concurrent_distinct_depreciation_posts_serialize_to_one_success(pool: PgPool) {
         let (state, headers, first, second, _period) = posting_fixture(pool).await;
         let (a, b) = tokio::join!(
