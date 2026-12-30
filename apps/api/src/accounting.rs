@@ -424,14 +424,24 @@ pub async fn preview_run(
     let mut lines = Vec::new();
     let mut total = Decimal::ZERO;
     for c in inputs {
-        let last_posted_end = c.last_posted_end.unwrap_or(NaiveDate::MIN);
-        let prior_entries = sqlx::query_as::<_,(Decimal,Decimal)>("SELECT COALESCE(SUM(le.cost_delta),0),COALESCE(SUM(le.accumulated_depreciation_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date < $3 AND e.effective_date > $4")
-            .bind(c.asset_id).bind(i.accounting_book_id).bind(scope.2).bind(last_posted_end)
-            .fetch_one(&mut *tx).await?;
-        let cost_at_start = c.acquisition_cost + prior_entries.0
-            + sqlx::query_scalar::<_,Decimal>("SELECT COALESCE(SUM(le.cost_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date <= $3")
-                .bind(c.asset_id).bind(i.accounting_book_id).bind(last_posted_end)
-                .fetch_one(&mut *tx).await?;
+        let prior_entries = sqlx::query_as::<_, (Decimal, Decimal)>(
+            "SELECT COALESCE(SUM(le.cost_delta),0),COALESCE(SUM(le.accumulated_depreciation_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date < $3 AND ($4::date IS NULL OR e.effective_date > $4)",
+        )
+        .bind(c.asset_id)
+        .bind(i.accounting_book_id)
+        .bind(scope.2)
+        .bind(c.last_posted_end)
+        .fetch_one(&mut *tx)
+        .await?;
+        let cost_before_last_posted_end = sqlx::query_scalar::<_, Decimal>(
+            "SELECT COALESCE(SUM(le.cost_delta),0) FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND $3::date IS NOT NULL AND e.effective_date <= $3",
+        )
+        .bind(c.asset_id)
+        .bind(i.accounting_book_id)
+        .bind(c.last_posted_end)
+        .fetch_one(&mut *tx)
+        .await?;
+        let cost_at_start = c.acquisition_cost + prior_entries.0 + cost_before_last_posted_end;
         let opening = c.posted_accumulated + prior_entries.1;
         let adjustments = sqlx::query_as::<_,LifecycleAdjustment>("SELECT e.id,e.effective_date,e.event_type,e.disposal_percent,e.reversal_of,le.cost_delta,le.accumulated_depreciation_delta FROM asset_lifecycle_book_entries le JOIN asset_lifecycle_events e ON e.id=le.event_id WHERE le.asset_id=$1 AND le.accounting_book_id=$2 AND e.status='posted' AND e.effective_date >= $3 AND e.effective_date <= $4 ORDER BY e.effective_date,e.created_at")
             .bind(c.asset_id).bind(i.accounting_book_id).bind(scope.2).bind(scope.3)
@@ -510,6 +520,39 @@ pub async fn post_run(
     if period_status != "open" {
         return Err(ApiError::Validation("accounting period is closed".into()));
     }
+
+    let another_run_posted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM depreciation_runs WHERE accounting_book_id=(SELECT accounting_book_id FROM depreciation_runs WHERE id=$1) AND accounting_period_id=$2 AND status='posted' AND id<>$1)",
+    )
+    .bind(run_id)
+    .bind(run.1)
+    .fetch_one(&mut *tx)
+    .await?;
+    if another_run_posted {
+        return Err(ApiError::Validation(
+            "depreciation has already been posted for this book and period".into(),
+        ));
+    }
+
+    let _locked_assets = sqlx::query(
+        "SELECT a.id FROM assets a JOIN depreciation_run_lines l ON l.asset_id=a.id WHERE l.run_id=$1 ORDER BY a.id FOR UPDATE OF a",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let stale_lifecycle_evidence: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM depreciation_run_lines l JOIN asset_lifecycle_book_entries le ON le.asset_id=l.asset_id AND le.accounting_book_id=l.accounting_book_id JOIN asset_lifecycle_events e ON e.id=le.event_id AND e.status='posted' JOIN depreciation_runs r ON r.id=l.run_id JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE l.run_id=$1 AND e.posted_at > r.created_at AND e.effective_date <= p.ends_on)",
+    )
+    .bind(run_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if stale_lifecycle_evidence {
+        return Err(ApiError::Validation(
+            "depreciation preview is stale because a cost-affecting lifecycle event was posted after preview creation; create a new preview".into(),
+        ));
+    }
+
     sqlx::query("UPDATE depreciation_runs SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1 AND status='previewed'").bind(run_id).bind(u.id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(
@@ -890,6 +933,28 @@ mod lifecycle_depreciation_integration_tests {
         .await
         .unwrap();
 
+        let stale_run: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,status,currency,total_depreciation,asset_count,snapshot,created_by) VALUES($1,$2,$3,'stale-before-lifecycle','previewed','YER',100,1,'{}',$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(current_period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO depreciation_run_lines(run_id,accounting_book_id,legal_entity_id,asset_id,policy_id,period_start,period_end,opening_accumulated_depreciation,depreciation_amount,closing_accumulated_depreciation,calculation_snapshot) VALUES($1,$2,$3,$4,$5,'2025-03-01','2025-03-31',200,100,300,'{}')",
+        )
+        .bind(stale_run)
+        .bind(book)
+        .bind(entity)
+        .bind(asset)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .unwrap();
+
         let event: Uuid = sqlx::query_scalar(
             "INSERT INTO asset_lifecycle_events(legal_entity_id,asset_id,event_type,accounting_period_id,effective_date,status,idempotency_key,reason,amount,before_snapshot,after_snapshot,created_by,posted_by,posted_at) VALUES($1,$2,'capitalization',$3,'2025-03-16','draft','cap-mid-period','approved component upgrade',250,'{}','{}',$4,NULL,NULL) RETURNING id",
         )
@@ -941,9 +1006,23 @@ mod lifecycle_depreciation_integration_tests {
         );
         headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
 
+        let stale_post = post_run(
+            State(state.clone()),
+            headers.clone(),
+            Path(stale_run),
+            Json(PostInput {
+                idempotency_key: "stale-before-lifecycle".into(),
+            }),
+        )
+        .await;
+        assert!(
+            stale_post.is_err(),
+            "a preview must be rejected if a cost-affecting lifecycle event was posted after it was created"
+        );
+
         let preview = preview_run(
             State(state.clone()),
-            headers,
+            headers.clone(),
             Json(PreviewInput {
                 accounting_book_id: book,
                 accounting_period_id: current_period,
@@ -973,6 +1052,18 @@ mod lifecycle_depreciation_integration_tests {
             line.get::<Decimal, _>("closing_accumulated_depreciation"),
             Decimal::from(200) + depreciation
         );
+
+        let posted_fresh_preview = post_run(
+            State(state),
+            headers,
+            Path(preview.run_id),
+            Json(PostInput {
+                idempotency_key: "march-lifecycle-preview".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(posted_fresh_preview.0["status"], "posted");
     }
 }
 
@@ -1061,5 +1152,325 @@ mod retirement_tests {
         assert_eq!(rows.last().unwrap().depreciation, Decimal::from(50));
         let total: Decimal = rows.iter().map(|row| row.depreciation).sum();
         assert!(total < Decimal::from(1200));
+    }
+}
+
+#[cfg(test)]
+mod posting_database_tests {
+    use super::*;
+    use axum::http::header;
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+
+    async fn posting_fixture(pool: PgPool) -> (AppState, HeaderMap, Uuid, Uuid, Uuid) {
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
+        )
+        .bind(format!("depreciation_post_{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let entity: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES($1,'Depreciation Posting Test') RETURNING id",
+        )
+        .bind(format!("DPT{}", &Uuid::new_v4().simple().to_string()[..16]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(user)
+            .bind(entity)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let book: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_books(legal_entity_id,code,name,currency) VALUES($1,'FIN','Financial','YER') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let period: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2025','2025-01-01','2025-12-31') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let run_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,currency,snapshot,created_by) VALUES($1,$2,$3,'key-A','YER','{}',$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let run_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,currency,snapshot,created_by) VALUES($1,$2,$3,'key-B','YER','{}',$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(period)
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let token = format!("depreciation-post-{}", Uuid::new_v4());
+        let token_hash = Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        sqlx::query(
+            "INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,NOW()+INTERVAL '1 hour')",
+        )
+        .bind(user)
+        .bind(token_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("momken_session={token}").parse().unwrap(),
+        );
+        headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+
+        (
+            AppState {
+                pool,
+                cookie_secure: false,
+                web_origin: "https://app.example".into(),
+            },
+            headers,
+            run_a,
+            run_b,
+            period,
+        )
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn only_one_distinct_depreciation_run_can_post_for_a_book_period(pool: PgPool) {
+        let (state, headers, first, second, _period) = posting_fixture(pool).await;
+        let posted = post_run(
+            State(state.clone()),
+            headers.clone(),
+            Path(first),
+            Json(PostInput {
+                idempotency_key: "key-A".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(posted.0["status"], "posted");
+
+        let replay = post_run(
+            State(state.clone()),
+            headers.clone(),
+            Path(first),
+            Json(PostInput {
+                idempotency_key: "key-A".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.0["idempotent"], true);
+
+        let duplicate = post_run(
+            State(state.clone()),
+            headers,
+            Path(second),
+            Json(PostInput {
+                idempotency_key: "key-B".into(),
+            }),
+        )
+        .await;
+        assert!(
+            duplicate.is_err(),
+            "a second distinct run must not post in the same book and period"
+        );
+
+        let posted_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM depreciation_runs WHERE accounting_book_id=(SELECT accounting_book_id FROM depreciation_runs WHERE id=$1) AND accounting_period_id=(SELECT accounting_period_id FROM depreciation_runs WHERE id=$1) AND status='posted'",
+        )
+        .bind(first)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(posted_count, 1);
+
+        let immutable =
+            sqlx::query(r#"UPDATE depreciation_runs SET snapshot='null'::jsonb WHERE id=$1"#)
+                .bind(first)
+                .execute(&state.pool)
+                .await;
+        assert!(immutable.is_err(), "posted run evidence must be immutable");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn posting_rejects_a_closed_accounting_period(pool: PgPool) {
+        let (state, headers, first, _second, period) = posting_fixture(pool).await;
+        sqlx::query("UPDATE accounting_periods SET status='closed' WHERE id=$1")
+            .bind(period)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let result = post_run(
+            State(state),
+            headers,
+            Path(first),
+            Json(PostInput {
+                idempotency_key: "key-A".into(),
+            }),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "closed periods must reject depreciation posting"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn asset_assignment_and_preview_are_idempotent_for_the_same_key(pool: PgPool) {
+        let (state, headers, run_id, _other_run, period_id) = posting_fixture(pool).await;
+        let (entity_id, book_id, user_id): (Uuid, Uuid, Uuid) = sqlx::query_as(
+            "SELECT r.legal_entity_id,r.accounting_book_id,ue.user_id FROM depreciation_runs r JOIN user_legal_entities ue ON ue.legal_entity_id=r.legal_entity_id WHERE r.id=$1 LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+
+        let branch_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        )
+        .bind(entity_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let category_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'EQUIP','Equipment',12) RETURNING id",
+        )
+        .bind(entity_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let asset_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'DEP-001','Test equipment','2025-01-01','2025-01-01',1200,0,12,$4) RETURNING id",
+        )
+        .bind(entity_id)
+        .bind(category_id)
+        .bind(branch_id)
+        .bind(user_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+
+        let policy = create_policy(
+            State(state.clone()),
+            headers.clone(),
+            Path(book_id),
+            Json(PolicyInput {
+                version: 1,
+                convention: Some("full_month".into()),
+                rounding_scale: Some(2),
+                effective_from: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            }),
+        )
+        .await
+        .unwrap();
+        let assigned = assign_asset(
+            State(state.clone()),
+            headers.clone(),
+            Path(book_id),
+            Json(BalanceInput {
+                asset_id,
+                policy_id: policy.0.id,
+                acquisition_cost: "1200".into(),
+                residual_value: "0".into(),
+                useful_life_months: 12,
+                in_service_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(assigned.0.asset_id, asset_id);
+
+        let first = preview_run(
+            State(state.clone()),
+            headers.clone(),
+            Json(PreviewInput {
+                accounting_book_id: book_id,
+                accounting_period_id: period_id,
+                idempotency_key: "preview-2025".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let second = preview_run(
+            State(state.clone()),
+            headers,
+            Json(PreviewInput {
+                accounting_book_id: book_id,
+                accounting_period_id: period_id,
+                idempotency_key: "preview-2025".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first.0.run_id, second.0.run_id);
+        assert_eq!(first.0.status, "previewed");
+        assert_eq!(first.0.asset_count, 1);
+        assert_eq!(first.0.total_depreciation, Decimal::from(1200));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn concurrent_distinct_depreciation_posts_serialize_to_one_success(pool: PgPool) {
+        let (state, headers, first, second, _period) = posting_fixture(pool).await;
+        let (a, b) = tokio::join!(
+            post_run(
+                State(state.clone()),
+                headers.clone(),
+                Path(first),
+                Json(PostInput {
+                    idempotency_key: "key-A".into(),
+                })
+            ),
+            post_run(
+                State(state.clone()),
+                headers,
+                Path(second),
+                Json(PostInput {
+                    idempotency_key: "key-B".into(),
+                })
+            ),
+        );
+
+        assert_ne!(a.is_ok(), b.is_ok(), "exactly one distinct run may post");
+        let posted_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM depreciation_runs WHERE status='posted'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(posted_count, 1);
     }
 }
