@@ -1269,7 +1269,7 @@ mod reversal_guard_tests {
         .await
         .unwrap()
         .0;
-        post_event(
+        let _posted_original = post_event(
             State(state.clone()),
             approver_headers.clone(),
             Path(original.id),
