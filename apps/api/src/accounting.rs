@@ -1492,13 +1492,12 @@ mod posting_database_tests {
     #[sqlx::test(migrations = "./migrations")]
     async fn policy_listing_is_entity_scoped_and_orders_latest_version_first(pool: PgPool) {
         let (state, headers, run_id, _other_run, _period) = posting_fixture(pool).await;
-        let book_id: Uuid = sqlx::query_scalar(
-            "SELECT accounting_book_id FROM depreciation_runs WHERE id=$1",
-        )
-        .bind(run_id)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
+        let book_id: Uuid =
+            sqlx::query_scalar("SELECT accounting_book_id FROM depreciation_runs WHERE id=$1")
+                .bind(run_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
 
         for version in [1, 2] {
             create_policy(
