@@ -8,7 +8,7 @@ An independent enterprise fixed-asset management platform focused on controlled 
 - [ ] Issue #2 foundation implementation in review: Rust API, PostgreSQL schema, Argon2id authentication, hashed sessions, RBAC, entity-scoped organization access and Arabic-first React administration shell.
 - [ ] Asset register and opening imports (#3).
 - [ ] Accounting books and depreciation engine (#4).
-- [ ] Asset lifecycle (#5).
+- [ ] Asset lifecycle backend implementation (#5, in review).
 - [ ] Custody and physical inventory (#6).
 - [ ] GL, audit reporting and reconciliation (#7).
 
@@ -84,3 +84,27 @@ API:
 - `POST /api/imports/assets/{id}/confirm`
 
 The first import iteration stages and validates asset master data only. Opening accumulated depreciation, book-specific balances, historical depreciation schedules, and migration reconciliation remain in later accounting/migration phases.
+
+
+## Asset lifecycle (Issue #5)
+
+Lifecycle transactions are created as drafts and require the separate `lifecycle:approve` permission to post. The draft creator cannot approve their own event; a different authorized user must post it. Draft creation and posting both validate that the effective date belongs to an open accounting period for the asset's legal entity; posting locks the period and asset rows to prevent races.
+
+Supported event types:
+- `capitalization`: positive addition to book cost.
+- `cost_adjustment`: positive or negative subsequent cost adjustment, constrained by each book's residual value.
+- `transfer`: move the asset to a branch and optional location within the same legal entity.
+- `disposal`: partial or full disposal with proceeds and a disposal percentage.
+- `retirement`: full retirement.
+- `reversal`: reverse a posted event through a new event; posted history is never overwritten, and out-of-sequence reversals are rejected.
+
+Each posted event stores before/after asset snapshots and immutable per-book cost, accumulated-depreciation, proceeds and carrying-value effects. Audit records expose creator, approver/poster, timestamps, effective date, reason and source reference. Idempotency keys are bound to the complete request.
+
+API:
+- `POST /api/assets/{id}/lifecycle-events` (create a draft)
+- `GET /api/assets/{id}/lifecycle-events` (audit timeline)
+- `POST /api/lifecycle-events/{id}/post` (approve and post)
+
+Retirement depreciation cutoff follows the book's convention: `full_month` includes the retirement month, `next_month` stops in the retirement month, and `daily_prorata` accrues through the effective retirement date. Reversed retirement events no longer impose a cutoff.
+
+Lifecycle book entries are a separate immutable subledger. They preserve reconciliation evidence without rewriting opening book balances or posted depreciation snapshots. Cost-basis integration into future depreciation calculations and general-ledger journals remain subsequent accounting work; journal generation/export is Issue #7.
