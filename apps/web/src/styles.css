@@ -125,3 +125,31 @@ footer{border-color:var(--line);color:#8490a0}
  .entity-context select{max-width:72%;min-width:0;flex:1}
  .asset-table{min-width:720px}
 }
+
+
+/* Custody, inventory, GL and audit operations */
+.control-workspace{margin-top:2rem;display:grid;gap:1.2rem}
+.control-panel{display:grid;gap:1rem;padding:1.25rem;border:1px solid var(--line);border-radius:14px;background:var(--surface)}
+.control-panel-heading{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}
+.control-panel-heading h3,.control-panel-heading span{margin:0}
+.control-panel-heading h3{display:flex;align-items:center;gap:.55rem;font-size:1.05rem}
+.control-panel-heading h3 svg{color:var(--brand)}
+.control-panel-heading>span,.empty-state{color:var(--muted);font-size:.85rem}
+.control-panel .admin-card{background:var(--surface-soft);border-color:var(--line);color:var(--ink)}
+.control-panel .admin-card label{display:grid;gap:.4rem;color:var(--ink);font-size:.82rem}
+.control-panel .admin-card input,.control-panel .admin-card select,.control-panel .admin-card textarea,.campaign-console select,.control-panel-heading input{width:100%;min-width:0;padding:.65rem .75rem;border:1px solid #d0d7e2;border-radius:8px;background:#fff;color:var(--ink)}
+.control-panel .admin-card textarea{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;direction:ltr;text-align:left}
+.control-panel .admin-card h4,.campaign-console h4{margin:0 0 .4rem;font-size:.98rem}
+.campaign-console{display:grid;gap:1rem;border:1px solid var(--line);background:var(--surface-soft)}
+.campaign-console .section-heading{align-items:center;flex-wrap:wrap}
+.campaign-console .section-heading select{max-width:290px}
+.scan-entry{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:end;gap:.75rem;padding:1rem;border:1px solid var(--line);border-radius:10px;background:#fff}
+.scan-entry label{display:grid;gap:.4rem;font-size:.82rem;color:var(--muted)}
+.scan-entry input{min-width:0;padding:.65rem .75rem;border:1px solid #d0d7e2;border-radius:8px;color:var(--ink);background:#fff}
+.reconciliation-form{margin-top:1rem;max-width:640px}
+.control-panel .asset-table-wrap{border-color:var(--line)}
+.control-panel .asset-table th{background:#f4f7fa;color:#526174}
+.control-panel .asset-table td{color:var(--ink);border-color:var(--line)}
+.control-panel .text-button{font-weight:650}
+.control-panel code{overflow-wrap:anywhere}
+@media(max-width:760px){.scan-entry{grid-template-columns:1fr}.control-panel{padding:1rem}.control-panel-heading{align-items:flex-start;flex-direction:column}.campaign-console .section-heading{align-items:stretch}.campaign-console .section-heading select{max-width:none}}
