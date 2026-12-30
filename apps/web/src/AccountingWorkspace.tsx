@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Calculator, BookOpen, FileCheck2, Plus, RefreshCw } from "lucide-react";
+import { Calculator, BookOpen, FileCheck2, RefreshCw } from "lucide-react";
 
 type PeriodOption = { id: string; legal_entity_id: string; code: string; starts_on: string; ends_on: string; status: string };
 type AssetOption = { id: string; asset_tag: string; name: string; acquisition_cost: string; residual_value: string; in_service_date: string; useful_life_months: number };
@@ -57,7 +57,7 @@ export default function AccountingWorkspace({ entityId, periods, assets, permiss
   const [residualValue, setResidualValue] = useState("0");
   const [usefulLife, setUsefulLife] = useState("60");
   const [inServiceDate, setInServiceDate] = useState("");
-  const [idempotencyKey, setIdempotencyKey] = useState(key);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(key);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
