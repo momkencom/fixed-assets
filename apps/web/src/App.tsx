@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Building2, CalendarDays, Languages, LockKeyhole, LogOut, ShieldCheck, Users, Search, Upload, Package } from "lucide-react";
+import AccountingWorkspace from "./AccountingWorkspace";
 
 type User = { id: string; username: string; permissions: string[] };
 type Entity = { id: string; code: string; name: string; functional_currency: string };
@@ -318,6 +319,8 @@ export default function App() {
               {importSummary&&<p className="success">{t("تم الاستيراد: ","Imported: ")}{importSummary.created_count} · {t("متجاوز: ","Skipped: ")}{importSummary.skipped_count} · {t("مرفوض: ","Rejected: ")}{importSummary.rejected_count}</p>}
             </section>
           )}
+
+          <AccountingWorkspace entityId={selectedEntity} periods={periods} assets={assetRows} permissions={user.permissions} english={english} />
 
           <div className="data-grid">
             <section className="data-card"><h2>{t("الكيانات القانونية", "Legal entities")}</h2>{entities.length ? entities.map(x => <div className="data-row" key={x.id}><b>{x.code}</b><span>{x.name}</span><small>{x.functional_currency}</small></div>) : <p>{t("لا توجد كيانات متاحة.", "No entities available.")}</p>}</section>
