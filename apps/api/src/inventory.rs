@@ -1,4 +1,8 @@
-use crate::{auth::require_permission, db::AppState, error::ApiError};
+use crate::{
+    auth::{ensure_origin, require_permission},
+    db::AppState,
+    error::ApiError,
+};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -59,6 +63,7 @@ pub async fn assign_custody(
     Path(asset): Path<Uuid>,
     Json(i): Json<CustodyInput>,
 ) -> Result<Json<CustodyEvent>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("custody:write")).await?;
     let reason = i.reason.trim();
     if reason.is_empty() || reason.len() > 2000 {
@@ -122,6 +127,7 @@ pub async fn create_identifier(
     Path(asset): Path<Uuid>,
     Json(i): Json<IdentifierInput>,
 ) -> Result<Json<AssetIdentifier>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     if !["qr", "barcode"].contains(&i.identifier_type.as_str()) {
         return Err(ApiError::Validation(
@@ -178,6 +184,7 @@ pub async fn create_campaign(
     h: HeaderMap,
     Json(i): Json<CampaignInput>,
 ) -> Result<Json<Campaign>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     let code = i.code.trim().to_uppercase();
     let name = i.name.trim();
@@ -195,6 +202,7 @@ pub async fn start_campaign(
     h: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Campaign>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     let mut tx = s.pool.begin().await?;
     let campaign = sqlx::query("SELECT legal_entity_id,branch_id,location_id,category_id FROM inventory_campaigns WHERE id=$1 AND status='draft' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=inventory_campaigns.legal_entity_id AND ue.user_id=$2) FOR UPDATE")
@@ -250,6 +258,7 @@ pub async fn capture_scan(
     Path(campaign): Path<Uuid>,
     Json(i): Json<ScanInput>,
 ) -> Result<Json<ScanAttempt>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     let client = i.client_event_id.trim();
     let raw = i.raw_identifier.trim();
@@ -329,6 +338,7 @@ pub async fn complete_campaign(
     h: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Campaign>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     let mut tx = s.pool.begin().await?;
     let c=sqlx::query("SELECT * FROM inventory_campaigns WHERE id=$1 AND status='active' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=inventory_campaigns.legal_entity_id AND ue.user_id=$2) FOR UPDATE").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::Validation("only an active campaign within your access can be completed".into()))?;
@@ -434,6 +444,7 @@ pub async fn resolve_discrepancy(
     Path(id): Path<Uuid>,
     Json(i): Json<ResolutionInput>,
 ) -> Result<Json<Resolution>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:resolve")).await?;
     let reason = i.reason.trim();
     let resolution = i.resolution.trim();
