@@ -51,7 +51,7 @@ export default function LifecycleWorkspace({ entityId, periods, branches, assets
   const [disposalPercent, setDisposalPercent] = useState("100");
   const [destinationBranchId, setDestinationBranchId] = useState("");
   const [reversalOf, setReversalOf] = useState("");
-  const [idempotencyKey, setIdempotencyKey] = useState(makeKey);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(makeKey);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
