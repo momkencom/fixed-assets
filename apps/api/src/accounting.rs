@@ -464,3 +464,97 @@ mod daily_tests {
         assert_eq!(sum, Decimal::from(1200));
     }
 }
+
+
+#[cfg(test)]
+mod posting_database_tests {
+    use super::*;
+    use axum::http::header;
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+
+    async fn posting_fixture(pool: PgPool) -> (AppState, HeaderMap, Uuid, Uuid) {
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
+        )
+        .bind(format!("depreciation_post_{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+            .bind(user).bind(role).execute(&pool).await.unwrap();
+        let entity: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES($1,'Depreciation Posting Test') RETURNING id",
+        )
+        .bind(format!("DPT{}", Uuid::new_v4().simple()))
+        .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+            .bind(user).bind(entity).execute(&pool).await.unwrap();
+        let book: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_books(legal_entity_id,code,name,currency) VALUES($1,'FIN','Financial','YER') RETURNING id",
+        )
+        .bind(entity).fetch_one(&pool).await.unwrap();
+        let period: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2025','2025-01-01','2025-12-31') RETURNING id",
+        )
+        .bind(entity).fetch_one(&pool).await.unwrap();
+        let run_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,currency,snapshot,created_by) VALUES($1,$2,$3,'key-A','YER','{}',$4) RETURNING id",
+        )
+        .bind(entity).bind(book).bind(period).bind(user).fetch_one(&pool).await.unwrap();
+        let run_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,currency,snapshot,created_by) VALUES($1,$2,$3,'key-B','YER','{}',$4) RETURNING id",
+        )
+        .bind(entity).bind(book).bind(period).bind(user).fetch_one(&pool).await.unwrap();
+        let token = format!("depreciation-post-{}", Uuid::new_v4());
+        let token_hash = Sha256::digest(token.as_bytes())
+            .iter().map(|b| format!("{b:02x}")).collect::<String>();
+        sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,NOW()+INTERVAL '1 hour')")
+            .bind(user).bind(token_hash).execute(&pool).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, format!("momken_session={token}").parse().unwrap());
+        headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+        (AppState { pool, cookie_secure: false, web_origin: "https://app.example".into() }, headers, run_a, run_b)
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn only_one_distinct_depreciation_run_can_post_for_a_book_period(pool: PgPool) {
+        let (state, headers, first, second) = posting_fixture(pool).await;
+        let posted = post_run(
+            State(state.clone()), headers.clone(), Path(first),
+            Json(PostInput { idempotency_key: "key-A".into() }),
+        ).await.unwrap();
+        assert_eq!(posted.0["status"], "posted");
+
+        let replay = post_run(
+            State(state.clone()), headers.clone(), Path(first),
+            Json(PostInput { idempotency_key: "key-A".into() }),
+        ).await.unwrap();
+        assert_eq!(replay.0["idempotent"], true);
+
+        let duplicate = post_run(
+            State(state.clone()), headers, Path(second),
+            Json(PostInput { idempotency_key: "key-B".into() }),
+        ).await;
+        assert!(duplicate.is_err(), "a second distinct run must not post in the same book and period");
+        let posted_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM depreciation_runs WHERE accounting_book_id=(SELECT accounting_book_id FROM depreciation_runs WHERE id=$1) AND accounting_period_id=(SELECT accounting_period_id FROM depreciation_runs WHERE id=$1) AND status='posted'",
+        ).bind(first).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(posted_count, 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn concurrent_distinct_depreciation_posts_serialize_to_one_success(pool: PgPool) {
+        let (state, headers, first, second) = posting_fixture(pool).await;
+        let (a, b) = tokio::join!(
+            post_run(State(state.clone()), headers.clone(), Path(first), Json(PostInput { idempotency_key: "key-A".into() })),
+            post_run(State(state.clone()), headers, Path(second), Json(PostInput { idempotency_key: "key-B".into() })),
+        );
+        assert_ne!(a.is_ok(), b.is_ok(), "exactly one distinct run may post");
+        let posted_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM depreciation_runs WHERE status='posted'")
+            .fetch_one(&state.pool).await.unwrap();
+        assert_eq!(posted_count, 1);
+    }
+}
