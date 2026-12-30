@@ -100,7 +100,7 @@ export default function LifecycleWorkspace({ entityId, periods, branches, assets
   if (!canRead && !canWrite && !canApprove) return null;
 
   return (
-    <section className="operations-workspace lifecycle-workspace">
+    <section className="operations-workspace lifecycle-workspace" id="lifecycle">
       <div className="section-heading"><div><span className="eyebrow">{t("دورة حياة الأصل", "ASSET LIFECYCLE")}</span><h2><History size={20} />{t("المعاملات والموافقات", "Transactions & approvals")}</h2></div></div>
       {error && <div className="error workspace-message" role="alert">{error}</div>}
       {notice && <div className="success workspace-message" role="status">{notice}</div>}
