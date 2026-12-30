@@ -365,6 +365,18 @@ pub async fn post_run(
     if period_status != "open" {
         return Err(ApiError::Validation("accounting period is closed".into()));
     }
+    let another_run_posted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM depreciation_runs WHERE accounting_book_id=(SELECT accounting_book_id FROM depreciation_runs WHERE id=$1) AND accounting_period_id=$2 AND status='posted' AND id<>$1)",
+    )
+    .bind(run_id)
+    .bind(run.1)
+    .fetch_one(&mut *tx)
+    .await?;
+    if another_run_posted {
+        return Err(ApiError::Validation(
+            "depreciation has already been posted for this book and period".into(),
+        ));
+    }
     sqlx::query("UPDATE depreciation_runs SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1 AND status='previewed'").bind(run_id).bind(u.id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(
