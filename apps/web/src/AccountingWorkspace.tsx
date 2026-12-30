@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Calculator, BookOpen, FileCheck2, Plus, RefreshCw } from "lucide-react";
 
 type PeriodOption = { id: string; legal_entity_id: string; code: string; starts_on: string; ends_on: string; status: string };
-type AssetOption = { id: string; asset_tag: string; name: string; acquisition_cost: string; useful_life_months: number };
+type AssetOption = { id: string; asset_tag: string; name: string; acquisition_cost: string; residual_value: string; in_service_date: string; useful_life_months: number };
 type Book = { id: string; legal_entity_id: string; code: string; name: string; book_type: string; currency: string; is_active: boolean };
 type Policy = { id: string; accounting_book_id: string; version: number; method: string; convention: string; rounding_scale: number; effective_from: string };
 type Preview = { run_id: string; status: string; asset_count: number; total_depreciation: string; currency: string; lines: { asset_id: string; policy_id: string; depreciation: string; calculation: Record<string, unknown> }[] };
@@ -101,6 +101,15 @@ export default function AccountingWorkspace({ entityId, periods, assets, permiss
   useEffect(() => {
     if (!assets.some(a => a.id === selectedAssetId)) setSelectedAssetId(assets[0]?.id ?? "");
   }, [assets]);
+
+  useEffect(() => {
+    if (selectedAsset) {
+      setBookCost(selectedAsset.acquisition_cost);
+      setResidualValue(selectedAsset.residual_value);
+      setUsefulLife(String(selectedAsset.useful_life_months));
+      setInServiceDate(selectedAsset.in_service_date);
+    }
+  }, [selectedAssetId, assets]);
 
   async function action(fn: () => Promise<void>) {
     setBusy(true); setError(""); setNotice("");
