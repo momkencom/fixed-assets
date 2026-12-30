@@ -1057,3 +1057,126 @@ mod entity_integrity_tests {
         assert!(cross_entity_resolver.is_err());
     }
 }
+
+
+#[cfg(test)]
+mod origin_security_tests {
+    use super::*;
+    use axum::http::header;
+
+    fn assert_forbidden<T>(result: Result<T, ApiError>) {
+        assert!(matches!(result, Err(ApiError::Forbidden)));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn all_inventory_mutations_reject_missing_and_untrusted_origins(pool: sqlx::PgPool) {
+        let state = AppState {
+            pool,
+            cookie_secure: false,
+            web_origin: "https://app.example".into(),
+        };
+        let missing = HeaderMap::new();
+
+        assert_forbidden(
+            assign_custody(
+                State(state.clone()),
+                missing.clone(),
+                Path(Uuid::nil()),
+                Json(CustodyInput {
+                    legal_entity_id: Uuid::nil(),
+                    custodian_user_id: None,
+                    effective_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                    reason: "Origin security test".into(),
+                    evidence_reference: None,
+                }),
+            )
+            .await,
+        );
+        assert_forbidden(
+            create_identifier(
+                State(state.clone()),
+                missing.clone(),
+                Path(Uuid::nil()),
+                Json(IdentifierInput {
+                    legal_entity_id: Uuid::nil(),
+                    identifier_type: "qr".into(),
+                }),
+            )
+            .await,
+        );
+        assert_forbidden(
+            create_campaign(
+                State(state.clone()),
+                missing.clone(),
+                Json(CampaignInput {
+                    legal_entity_id: Uuid::nil(),
+                    code: "ORIGIN".into(),
+                    name: "Origin security test".into(),
+                    branch_id: Uuid::nil(),
+                    location_id: None,
+                    category_id: None,
+                }),
+            )
+            .await,
+        );
+        assert_forbidden(start_campaign(
+            State(state.clone()),
+            missing.clone(),
+            Path(Uuid::nil()),
+        )
+        .await);
+        assert_forbidden(
+            capture_scan(
+                State(state.clone()),
+                missing.clone(),
+                Path(Uuid::nil()),
+                Json(ScanInput {
+                    client_event_id: "origin-test".into(),
+                    raw_identifier: "ORIGIN-TEST".into(),
+                    observed_branch_id: None,
+                    observed_location_id: None,
+                    observed_custodian_user_id: None,
+                    note: None,
+                }),
+            )
+            .await,
+        );
+        assert_forbidden(complete_campaign(
+            State(state.clone()),
+            missing.clone(),
+            Path(Uuid::nil()),
+        )
+        .await);
+        assert_forbidden(
+            resolve_discrepancy(
+                State(state.clone()),
+                missing,
+                Path(Uuid::nil()),
+                Json(ResolutionInput {
+                    resolution: "verified".into(),
+                    reason: "Origin security test".into(),
+                    evidence_reference: None,
+                }),
+            )
+            .await,
+        );
+
+        let mut untrusted = HeaderMap::new();
+        untrusted.insert(header::ORIGIN, "https://attacker.example".parse().unwrap());
+        assert_forbidden(
+            assign_custody(
+                State(state),
+                untrusted,
+                Path(Uuid::nil()),
+                Json(CustodyInput {
+                    legal_entity_id: Uuid::nil(),
+                    custodian_user_id: None,
+                    effective_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                    reason: "Untrusted origin test".into(),
+                    evidence_reference: None,
+                }),
+            )
+            .await,
+        );
+    }
+}
