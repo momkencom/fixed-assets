@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Building2, CalendarDays, Languages, LockKeyhole, LogOut, ShieldCheck, Users, Search, Upload, Package } from "lucide-react";
 import AccountingWorkspace from "./AccountingWorkspace";
 import LifecycleWorkspace from "./LifecycleWorkspace";
+import ControlWorkspace from "./ControlWorkspace";
 
 type User = { id: string; username: string; permissions: string[] };
 type Entity = { id: string; code: string; name: string; functional_currency: string };
@@ -206,6 +207,7 @@ export default function App() {
             {can("assets:read") && <a href="#assets" className={`nav-link${activeSection === "#assets" ? " active" : ""}`} aria-current={activeSection === "#assets" ? "page" : undefined}><Package size={17}/>{t("سجل الأصول","Asset register")}</a>}
             {can("accounting:read") && <a href="#accounting" className={`nav-link${activeSection === "#accounting" ? " active" : ""}`} aria-current={activeSection === "#accounting" ? "page" : undefined}><CalendarDays size={17}/>{t("المحاسبة والإهلاك","Accounting & depreciation")}</a>}
             {can("lifecycle:read") && <a href="#lifecycle" className={`nav-link${activeSection === "#lifecycle" ? " active" : ""}`} aria-current={activeSection === "#lifecycle" ? "page" : undefined}><ShieldCheck size={17}/>{t("دورة حياة الأصل","Asset lifecycle")}</a>}
+            {(can("inventory:read") || can("inventory:write") || can("gl:read") || can("gl:write") || can("reconciliation:write") || can("audit:read")) && <a href="#controls" className={`nav-link${activeSection === "#controls" ? " active" : ""}`} aria-current={activeSection === "#controls" ? "page" : undefined}><ShieldCheck size={17}/>{t("العهد والتسويات","Controls & reconciliation")}</a>}
             {(can("organization:write") || can("users:write") || can("periods:write")) && <a href="#administration" className={`nav-link${activeSection === "#administration" ? " active" : ""}`} aria-current={activeSection === "#administration" ? "page" : undefined}><Users size={17}/>{t("الإدارة","Administration")}</a>}
             <div className="sidebar-footer"><span className="online-dot"/>{t("اتصال آمن","Secure session")}</div>
           </aside>
@@ -347,6 +349,7 @@ export default function App() {
 
           <AccountingWorkspace entityId={selectedEntity} periods={periods} assets={assetRows} permissions={user.permissions} english={english} />
           <LifecycleWorkspace entityId={selectedEntity} periods={periods} branches={branches} assets={assetRows} permissions={user.permissions} currentUserId={user.id} english={english} />
+          <ControlWorkspace entityId={selectedEntity} branches={branches} periods={periods} assets={assetRows} permissions={user.permissions} english={english} />
 
           <div className="data-grid">
             <section className="data-card"><h2>{t("الكيانات القانونية", "Legal entities")}</h2>{entities.length ? entities.map(x => <div className="data-row" key={x.id}><b>{x.code}</b><span>{x.name}</span><small>{x.functional_currency}</small></div>) : <p>{t("لا توجد كيانات متاحة.", "No entities available.")}</p>}</section>
