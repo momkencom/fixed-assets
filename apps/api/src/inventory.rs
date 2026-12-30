@@ -1036,5 +1036,24 @@ mod entity_integrity_tests {
         .execute(&pool)
         .await;
         assert!(mismatched_location.is_err());
+
+        let discrepancy: Uuid = sqlx::query_scalar(
+            "INSERT INTO inventory_discrepancies(campaign_id,legal_entity_id,asset_id,discrepancy_type) VALUES($1,$2,$3,'missing') RETURNING id",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let cross_entity_resolver = sqlx::query(
+            "INSERT INTO inventory_discrepancy_resolutions(discrepancy_id,legal_entity_id,resolution,reason,resolved_by) VALUES($1,$2,'confirmed','Cross entity resolver',$3)",
+        )
+        .bind(discrepancy)
+        .bind(entity_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_resolver.is_err());
     }
 }
