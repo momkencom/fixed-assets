@@ -840,3 +840,190 @@ mod database_tests {
         assert!(after.iter().any(|d| d.id == missing.id && d.status == "resolved"));
     }
 }
+
+
+#[cfg(test)]
+mod entity_integrity_tests {
+    use super::*;
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn custody_and_inventory_references_cannot_cross_legal_entities(pool: PgPool) {
+        let user_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
+        )
+        .bind(format!("scope_a_{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let user_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
+        )
+        .bind(format!("scope_b_{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let entity_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES($1,'Scope A') RETURNING id",
+        )
+        .bind(format!("SCOPEA{}", &Uuid::new_v4().simple().to_string()[..14]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let entity_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES($1,'Scope B') RETURNING id",
+        )
+        .bind(format!("SCOPEB{}", &Uuid::new_v4().simple().to_string()[..14]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2),($3,$4)")
+            .bind(user_a)
+            .bind(entity_a)
+            .bind(user_b)
+            .bind(entity_b)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let branch_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        )
+        .bind(entity_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let branch_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        )
+        .bind(entity_b)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let location_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO locations(branch_id,code,name) VALUES($1,'REMOTE','Remote Location') RETURNING id",
+        )
+        .bind(branch_b)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let category_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'EQUIP','Equipment',36) RETURNING id",
+        )
+        .bind(entity_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let asset_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'SCOPE-001','Scoped asset','2025-01-01','2025-01-01',1000,0,36,$4) RETURNING id",
+        )
+        .bind(entity_a)
+        .bind(category_a)
+        .bind(branch_a)
+        .bind(user_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let campaign_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO inventory_campaigns(legal_entity_id,code,name,branch_id,created_by) VALUES($1,'SCOPE-COUNT','Scope count',$2,$3) RETURNING id",
+        )
+        .bind(entity_a)
+        .bind(branch_a)
+        .bind(user_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let cross_entity_custodian = sqlx::query(
+            "INSERT INTO asset_custody_events(legal_entity_id,asset_id,custodian_user_id,effective_date,reason,recorded_by) VALUES($1,$2,$3,'2025-02-01','Cross entity custodian',$4)",
+        )
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(user_b)
+        .bind(user_a)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_custodian.is_err());
+
+        let cross_entity_recorder = sqlx::query(
+            "INSERT INTO asset_custody_events(legal_entity_id,asset_id,custodian_user_id,effective_date,reason,recorded_by) VALUES($1,$2,$3,'2025-02-02','Cross entity recorder',$4)",
+        )
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(user_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_recorder.is_err());
+
+        let cross_entity_identifier = sqlx::query(
+            "INSERT INTO asset_identifiers(legal_entity_id,asset_id,identifier_type,identifier_value,created_by) VALUES($1,$2,'qr','SCOPE-CROSS-IDENTIFIER',$3)",
+        )
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_identifier.is_err());
+
+        let cross_entity_campaign = sqlx::query(
+            "INSERT INTO inventory_campaigns(legal_entity_id,code,name,branch_id,created_by) VALUES($1,'BAD-CREATOR','Bad creator',$2,$3)",
+        )
+        .bind(entity_a)
+        .bind(branch_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_campaign.is_err());
+
+        let cross_entity_expected_custodian = sqlx::query(
+            "INSERT INTO inventory_campaign_expected_assets(campaign_id,legal_entity_id,asset_id,expected_branch_id,expected_custodian_user_id) VALUES($1,$2,$3,$4,$5)",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(branch_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_expected_custodian.is_err());
+
+        let cross_entity_scanner = sqlx::query(
+            "INSERT INTO inventory_scan_attempts(campaign_id,legal_entity_id,client_event_id,raw_identifier,asset_id,scan_status,observed_branch_id,scanned_by) VALUES($1,$2,'bad-scanner','SCOPE-001',$3,'captured',$4,$5)",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(branch_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_scanner.is_err());
+
+        let cross_entity_observed_custodian = sqlx::query(
+            "INSERT INTO inventory_scan_attempts(campaign_id,legal_entity_id,client_event_id,raw_identifier,asset_id,scan_status,observed_branch_id,observed_custodian_user_id,scanned_by) VALUES($1,$2,'bad-custodian','SCOPE-001',$3,'captured',$4,$5,$6)",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(branch_a)
+        .bind(user_b)
+        .bind(user_a)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_observed_custodian.is_err());
+
+        let mismatched_location = sqlx::query(
+            "INSERT INTO inventory_scan_attempts(campaign_id,legal_entity_id,client_event_id,raw_identifier,asset_id,scan_status,observed_branch_id,observed_location_id,scanned_by) VALUES($1,$2,'bad-location','SCOPE-001',$3,'captured',$4,$5,$6)",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(branch_a)
+        .bind(location_b)
+        .bind(user_a)
+        .execute(&pool)
+        .await;
+        assert!(mismatched_location.is_err());
+    }
+}
