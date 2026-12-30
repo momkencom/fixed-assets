@@ -500,7 +500,7 @@ mod posting_database_tests {
         let entity: Uuid = sqlx::query_scalar(
             "INSERT INTO legal_entities(code,name) VALUES($1,'Depreciation Posting Test') RETURNING id",
         )
-        .bind(format!("DPT{}", Uuid::new_v4().simple()))
+        .bind(format!("DPT{}", &Uuid::new_v4().simple().to_string()[..20]))
         .fetch_one(&pool).await.unwrap();
         sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
             .bind(user).bind(entity).execute(&pool).await.unwrap();
