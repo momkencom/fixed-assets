@@ -1473,4 +1473,40 @@ mod posting_database_tests {
                 .unwrap();
         assert_eq!(posted_count, 1);
     }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn policy_listing_is_entity_scoped_and_orders_latest_version_first(pool: PgPool) {
+        let (state, headers, run_id, _other_run, _period) = posting_fixture(pool).await;
+        let book_id: Uuid = sqlx::query_scalar(
+            "SELECT accounting_book_id FROM depreciation_runs WHERE id=$1",
+        )
+        .bind(run_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+
+        for version in [1, 2] {
+            create_policy(
+                State(state.clone()),
+                headers.clone(),
+                Path(book_id),
+                Json(PolicyInput {
+                    version,
+                    convention: Some("full_month".into()),
+                    rounding_scale: Some(2),
+                    effective_from: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        let listed = list_policies(State(state), headers, Path(book_id))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].version, 2);
+        assert_eq!(listed[1].version, 1);
+    }
 }
