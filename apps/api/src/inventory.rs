@@ -926,13 +926,13 @@ mod entity_integrity_tests {
         sqlx::query(
             "INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2),($3,$4)",
         )
-            .bind(user_a)
-            .bind(entity_a)
-            .bind(user_b)
-            .bind(entity_b)
-            .execute(&pool)
-            .await
-            .unwrap();
+        .bind(user_a)
+        .bind(entity_a)
+        .bind(user_b)
+        .bind(entity_b)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let branch_a: Uuid = sqlx::query_scalar(
             "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
@@ -1094,7 +1094,6 @@ mod entity_integrity_tests {
         assert!(cross_entity_resolver.is_err());
     }
 }
-
 
 #[cfg(test)]
 mod origin_security_tests {
