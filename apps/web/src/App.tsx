@@ -31,6 +31,7 @@ export default function App() {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [english, setEnglish] = useState(false);
+  const [activeSection, setActiveSection] = useState(window.location.hash || "#overview");
   const [entities, setEntities] = useState<Entity[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [periods, setPeriods] = useState<Period[]>([]);
@@ -93,6 +94,12 @@ export default function App() {
       if (!assetBranchId && branchRows.length) setAssetBranchId(branchRows[0].id);
     }
   }
+
+  useEffect(() => {
+    const syncActiveSection = () => setActiveSection(window.location.hash || "#overview");
+    window.addEventListener("hashchange", syncActiveSection);
+    return () => window.removeEventListener("hashchange", syncActiveSection);
+  }, []);
 
   useEffect(() => {
     request<User>("/api/auth/me").then(setUser).catch(() => setUser(null));
@@ -195,11 +202,11 @@ export default function App() {
         <section className="dashboard">
           <aside className="workspace-sidebar" aria-label={t("التنقل الرئيسي","Main navigation")}>
             <div className="sidebar-caption">{t("مساحة العمل","WORKSPACE")}</div>
-            <a href="#overview" className={`nav-link${window.location.hash === "#overview" || !window.location.hash ? " active" : ""}`} aria-current={window.location.hash === "#overview" || !window.location.hash ? "page" : undefined}><Building2 size={17}/>{t("نظرة عامة","Overview")}</a>
-            {can("assets:read") && <a href="#assets" className={`nav-link${window.location.hash === "#assets" ? " active" : ""}`} aria-current={window.location.hash === "#assets" ? "page" : undefined}><Package size={17}/>{t("سجل الأصول","Asset register")}</a>}
-            {can("accounting:read") && <a href="#accounting" className={`nav-link${window.location.hash === "#accounting" ? " active" : ""}`} aria-current={window.location.hash === "#accounting" ? "page" : undefined}><CalendarDays size={17}/>{t("المحاسبة والإهلاك","Accounting & depreciation")}</a>}
-            {can("lifecycle:read") && <a href="#lifecycle" className={`nav-link${window.location.hash === "#lifecycle" ? " active" : ""}`} aria-current={window.location.hash === "#lifecycle" ? "page" : undefined}><ShieldCheck size={17}/>{t("دورة حياة الأصل","Asset lifecycle")}</a>}
-            {(can("organization:write") || can("users:write") || can("periods:write")) && <a href="#administration" className={`nav-link${window.location.hash === "#administration" ? " active" : ""}`} aria-current={window.location.hash === "#administration" ? "page" : undefined}><Users size={17}/>{t("الإدارة","Administration")}</a>}
+            <a href="#overview" className={`nav-link${activeSection === "#overview" ? " active" : ""}`} aria-current={activeSection === "#overview" ? "page" : undefined}><Building2 size={17}/>{t("نظرة عامة","Overview")}</a>
+            {can("assets:read") && <a href="#assets" className={`nav-link${activeSection === "#assets" ? " active" : ""}`} aria-current={activeSection === "#assets" ? "page" : undefined}><Package size={17}/>{t("سجل الأصول","Asset register")}</a>}
+            {can("accounting:read") && <a href="#accounting" className={`nav-link${activeSection === "#accounting" ? " active" : ""}`} aria-current={activeSection === "#accounting" ? "page" : undefined}><CalendarDays size={17}/>{t("المحاسبة والإهلاك","Accounting & depreciation")}</a>}
+            {can("lifecycle:read") && <a href="#lifecycle" className={`nav-link${activeSection === "#lifecycle" ? " active" : ""}`} aria-current={activeSection === "#lifecycle" ? "page" : undefined}><ShieldCheck size={17}/>{t("دورة حياة الأصل","Asset lifecycle")}</a>}
+            {(can("organization:write") || can("users:write") || can("periods:write")) && <a href="#administration" className={`nav-link${activeSection === "#administration" ? " active" : ""}`} aria-current={activeSection === "#administration" ? "page" : undefined}><Users size={17}/>{t("الإدارة","Administration")}</a>}
             <div className="sidebar-footer"><span className="online-dot"/>{t("اتصال آمن","Secure session")}</div>
           </aside>
           <div className="welcome" id="overview">
