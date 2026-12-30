@@ -2447,5 +2447,22 @@ mod reconciliation_tests {
         .await
         .unwrap();
         assert_eq!(runs, 1);
+
+        let reconciliation_run_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM opening_aware_reconciliation_runs WHERE gl_import_id=$1",
+        )
+        .bind(closing.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let audit: (Uuid, String) = sqlx::query_as(
+            "SELECT actor_id,action FROM audit_events WHERE object_type='opening_aware_reconciliation_runs' AND object_id=$1",
+        )
+        .bind(reconciliation_run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit.0, user);
+        assert_eq!(audit.1, "created");
     }
 }
