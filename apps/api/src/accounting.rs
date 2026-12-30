@@ -510,6 +510,26 @@ pub async fn post_run(
     if period_status != "open" {
         return Err(ApiError::Validation("accounting period is closed".into()));
     }
+
+    let _locked_assets = sqlx::query(
+        "SELECT a.id FROM assets a JOIN depreciation_run_lines l ON l.asset_id=a.id WHERE l.run_id=$1 ORDER BY a.id FOR UPDATE OF a",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let stale_lifecycle_evidence: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM depreciation_run_lines l JOIN asset_lifecycle_book_entries le ON le.asset_id=l.asset_id AND le.accounting_book_id=l.accounting_book_id JOIN asset_lifecycle_events e ON e.id=le.event_id AND e.status='posted' JOIN depreciation_runs r ON r.id=l.run_id JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE l.run_id=$1 AND e.posted_at > r.created_at AND e.effective_date <= p.ends_on)",
+    )
+    .bind(run_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if stale_lifecycle_evidence {
+        return Err(ApiError::Validation(
+            "depreciation preview is stale because a cost-affecting lifecycle event was posted after preview creation; create a new preview".into(),
+        ));
+    }
+
     sqlx::query("UPDATE depreciation_runs SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1 AND status='previewed'").bind(run_id).bind(u.id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(
