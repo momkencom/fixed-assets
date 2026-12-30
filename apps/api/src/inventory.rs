@@ -1,4 +1,8 @@
-use crate::{auth::require_permission, db::AppState, error::ApiError};
+use crate::{
+    auth::{ensure_origin, require_permission},
+    db::AppState,
+    error::ApiError,
+};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -59,6 +63,7 @@ pub async fn assign_custody(
     Path(asset): Path<Uuid>,
     Json(i): Json<CustodyInput>,
 ) -> Result<Json<CustodyEvent>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("custody:write")).await?;
     let reason = i.reason.trim();
     if reason.is_empty() || reason.len() > 2000 {
@@ -122,6 +127,7 @@ pub async fn create_identifier(
     Path(asset): Path<Uuid>,
     Json(i): Json<IdentifierInput>,
 ) -> Result<Json<AssetIdentifier>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     if !["qr", "barcode"].contains(&i.identifier_type.as_str()) {
         return Err(ApiError::Validation(
@@ -178,6 +184,7 @@ pub async fn create_campaign(
     h: HeaderMap,
     Json(i): Json<CampaignInput>,
 ) -> Result<Json<Campaign>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     let code = i.code.trim().to_uppercase();
     let name = i.name.trim();
@@ -195,6 +202,7 @@ pub async fn start_campaign(
     h: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Campaign>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     let mut tx = s.pool.begin().await?;
     let campaign = sqlx::query("SELECT legal_entity_id,branch_id,location_id,category_id FROM inventory_campaigns WHERE id=$1 AND status='draft' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=inventory_campaigns.legal_entity_id AND ue.user_id=$2) FOR UPDATE")
@@ -206,8 +214,8 @@ pub async fn start_campaign(
     let category: Option<Uuid> = campaign.get("category_id");
     sqlx::query("INSERT INTO inventory_campaign_expected_assets(campaign_id,legal_entity_id,asset_id,expected_branch_id,expected_location_id,expected_custodian_user_id) SELECT $1,a.legal_entity_id,a.id,a.branch_id,a.location_id,(SELECT ce.custodian_user_id FROM asset_custody_events ce WHERE ce.asset_id=a.id AND ce.effective_date<=CURRENT_DATE ORDER BY ce.effective_date DESC,ce.recorded_at DESC LIMIT 1) FROM assets a WHERE a.legal_entity_id=$2 AND a.branch_id=$3 AND ($4::uuid IS NULL OR a.location_id=$4) AND ($5::uuid IS NULL OR a.category_id=$5)")
         .bind(id).bind(entity).bind(branch).bind(location).bind(category).execute(&mut *tx).await?;
-    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='active',started_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at")
-        .bind(id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='active',started_at=NOW(),started_by=$2 WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at")
+        .bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(row))
 }
@@ -250,6 +258,7 @@ pub async fn capture_scan(
     Path(campaign): Path<Uuid>,
     Json(i): Json<ScanInput>,
 ) -> Result<Json<ScanAttempt>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     let client = i.client_event_id.trim();
     let raw = i.raw_identifier.trim();
@@ -329,6 +338,7 @@ pub async fn complete_campaign(
     h: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Campaign>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:write")).await?;
     let mut tx = s.pool.begin().await?;
     let c=sqlx::query("SELECT * FROM inventory_campaigns WHERE id=$1 AND status='active' AND EXISTS(SELECT 1 FROM user_legal_entities ue WHERE ue.legal_entity_id=inventory_campaigns.legal_entity_id AND ue.user_id=$2) FOR UPDATE").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?.ok_or(ApiError::Validation("only an active campaign within your access can be completed".into()))?;
@@ -388,7 +398,7 @@ pub async fn complete_campaign(
             }
         }
     }
-    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='completed',completed_at=NOW() WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at").bind(id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query_as::<_,Campaign>("UPDATE inventory_campaigns SET status='completed',completed_at=NOW(),completed_by=$2 WHERE id=$1 RETURNING id,legal_entity_id,code,name,branch_id,location_id,category_id,status,created_at,started_at,completed_at").bind(id).bind(actor.id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(row))
 }
@@ -434,6 +444,7 @@ pub async fn resolve_discrepancy(
     Path(id): Path<Uuid>,
     Json(i): Json<ResolutionInput>,
 ) -> Result<Json<Resolution>, ApiError> {
+    ensure_origin(&h, &s.web_origin)?;
     let actor = require_permission(&s, &h, Some("inventory:resolve")).await?;
     let reason = i.reason.trim();
     let resolution = i.resolution.trim();
@@ -443,11 +454,22 @@ pub async fn resolve_discrepancy(
         ));
     }
     let mut tx = s.pool.begin().await?;
-    let legal_entity_id = sqlx::query_scalar::<_, Uuid>("SELECT c.legal_entity_id FROM inventory_discrepancies d JOIN inventory_campaigns c ON c.id=d.campaign_id JOIN user_legal_entities ue ON ue.legal_entity_id=c.legal_entity_id WHERE d.id=$1 AND d.status='open' AND ue.user_id=$2 FOR UPDATE OF d").bind(id).bind(actor.id).fetch_optional(&mut *tx).await?;
-    let Some(legal_entity_id) = legal_entity_id else {
-        return Err(ApiError::NotFound);
-    };
-    let row=sqlx::query_as::<_,Resolution>("INSERT INTO inventory_discrepancy_resolutions(discrepancy_id,legal_entity_id,resolution,reason,evidence_reference,resolved_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,discrepancy_id,resolution,reason,evidence_reference,resolved_by,resolved_at").bind(id).bind(legal_entity_id).bind(resolution).bind(reason).bind(i.evidence_reference.as_deref().map(str::trim).filter(|x|!x.is_empty())).bind(actor.id).fetch_one(&mut *tx).await?;
+    let discrepancy = sqlx::query("SELECT d.id,d.legal_entity_id FROM inventory_discrepancies d JOIN inventory_campaigns c ON c.id=d.campaign_id JOIN user_legal_entities ue ON ue.legal_entity_id=c.legal_entity_id WHERE d.id=$1 AND d.status='open' AND ue.user_id=$2 FOR UPDATE OF d")
+        .bind(id)
+        .bind(actor.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let entity: Uuid = discrepancy.get("legal_entity_id");
+    let row=sqlx::query_as::<_,Resolution>("INSERT INTO inventory_discrepancy_resolutions(discrepancy_id,legal_entity_id,resolution,reason,evidence_reference,resolved_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,discrepancy_id,resolution,reason,evidence_reference,resolved_by,resolved_at")
+        .bind(id)
+        .bind(entity)
+        .bind(resolution)
+        .bind(reason)
+        .bind(i.evidence_reference.as_deref().map(str::trim).filter(|x|!x.is_empty()))
+        .bind(actor.id)
+        .fetch_one(&mut *tx)
+        .await?;
     sqlx::query("UPDATE inventory_discrepancies SET status='resolved' WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -725,11 +747,7 @@ mod database_tests {
         let moved_branch: Uuid = sqlx::query_scalar("INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'REMOTE','Remote Office') RETURNING id")
             .bind(entity).fetch_one(&state.pool).await.unwrap();
         sqlx::query("UPDATE assets SET branch_id=$1 WHERE id=$2")
-            .bind(moved_branch)
-            .bind(asset)
-            .execute(&state.pool)
-            .await
-            .unwrap();
+            .bind(moved_branch).bind(asset).execute(&state.pool).await.unwrap();
 
         let unknown = capture_scan(
             State(state.clone()),
@@ -804,6 +822,14 @@ mod database_tests {
             .unwrap()
             .0;
         assert_eq!(completed.status, "completed");
+        let campaign_audit_actors: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT actor_id FROM audit_events WHERE object_type='inventory_campaigns' AND object_id=$1 AND action='status_changed' ORDER BY occurred_at",
+        )
+        .bind(campaign.id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(campaign_audit_actors, vec![user, user]);
         let replay_after_completion = capture_scan(
             State(state.clone()),
             headers.clone(),
@@ -820,14 +846,9 @@ mod database_tests {
                 .unwrap()
                 .0;
         assert_eq!(discrepancies.len(), 2);
-        assert!(discrepancies
-            .iter()
-            .any(|d| d.discrepancy_type == "missing"));
+        assert!(discrepancies.iter().any(|d| d.discrepancy_type == "missing"));
         assert!(discrepancies.iter().any(|d| d.discrepancy_type == "moved"));
-        let missing = discrepancies
-            .iter()
-            .find(|d| d.discrepancy_type == "missing")
-            .unwrap();
+        let missing = discrepancies.iter().find(|d| d.discrepancy_type == "missing").unwrap();
         let resolved = resolve_discrepancy(
             State(state.clone()),
             headers.clone(),
@@ -846,8 +867,335 @@ mod database_tests {
             .await
             .unwrap()
             .0;
-        assert!(after
-            .iter()
-            .any(|d| d.id == missing.id && d.status == "resolved"));
+        assert!(after.iter().any(|d| d.id == missing.id && d.status == "resolved"));
+    }
+}
+
+
+#[cfg(test)]
+mod entity_integrity_tests {
+    use super::*;
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn custody_and_inventory_references_cannot_cross_legal_entities(pool: PgPool) {
+        let user_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
+        )
+        .bind(format!("scope_a_{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let user_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
+        )
+        .bind(format!("scope_b_{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let entity_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES($1,'Scope A') RETURNING id",
+        )
+        .bind(format!("SCOPEA{}", &Uuid::new_v4().simple().to_string()[..14]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let entity_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES($1,'Scope B') RETURNING id",
+        )
+        .bind(format!("SCOPEB{}", &Uuid::new_v4().simple().to_string()[..14]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2),($3,$4)")
+            .bind(user_a)
+            .bind(entity_a)
+            .bind(user_b)
+            .bind(entity_b)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let branch_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        )
+        .bind(entity_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let branch_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        )
+        .bind(entity_b)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let location_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO locations(branch_id,code,name) VALUES($1,'REMOTE','Remote Location') RETURNING id",
+        )
+        .bind(branch_b)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let category_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'EQUIP','Equipment',36) RETURNING id",
+        )
+        .bind(entity_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let asset_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'SCOPE-001','Scoped asset','2025-01-01','2025-01-01',1000,0,36,$4) RETURNING id",
+        )
+        .bind(entity_a)
+        .bind(category_a)
+        .bind(branch_a)
+        .bind(user_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let campaign_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO inventory_campaigns(legal_entity_id,code,name,branch_id,created_by) VALUES($1,'SCOPE-COUNT','Scope count',$2,$3) RETURNING id",
+        )
+        .bind(entity_a)
+        .bind(branch_a)
+        .bind(user_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let cross_entity_custodian = sqlx::query(
+            "INSERT INTO asset_custody_events(legal_entity_id,asset_id,custodian_user_id,effective_date,reason,recorded_by) VALUES($1,$2,$3,'2025-02-01','Cross entity custodian',$4)",
+        )
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(user_b)
+        .bind(user_a)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_custodian.is_err());
+
+        let cross_entity_recorder = sqlx::query(
+            "INSERT INTO asset_custody_events(legal_entity_id,asset_id,custodian_user_id,effective_date,reason,recorded_by) VALUES($1,$2,$3,'2025-02-02','Cross entity recorder',$4)",
+        )
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(user_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_recorder.is_err());
+
+        let cross_entity_identifier = sqlx::query(
+            "INSERT INTO asset_identifiers(legal_entity_id,asset_id,identifier_type,identifier_value,created_by) VALUES($1,$2,'qr','SCOPE-CROSS-IDENTIFIER',$3)",
+        )
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_identifier.is_err());
+
+        let cross_entity_campaign = sqlx::query(
+            "INSERT INTO inventory_campaigns(legal_entity_id,code,name,branch_id,created_by) VALUES($1,'BAD-CREATOR','Bad creator',$2,$3)",
+        )
+        .bind(entity_a)
+        .bind(branch_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_campaign.is_err());
+
+        let cross_entity_expected_custodian = sqlx::query(
+            "INSERT INTO inventory_campaign_expected_assets(campaign_id,legal_entity_id,asset_id,expected_branch_id,expected_custodian_user_id) VALUES($1,$2,$3,$4,$5)",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(branch_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_expected_custodian.is_err());
+
+        let cross_entity_scanner = sqlx::query(
+            "INSERT INTO inventory_scan_attempts(campaign_id,legal_entity_id,client_event_id,raw_identifier,asset_id,scan_status,observed_branch_id,scanned_by) VALUES($1,$2,'bad-scanner','SCOPE-001',$3,'captured',$4,$5)",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(branch_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_scanner.is_err());
+
+        let cross_entity_observed_custodian = sqlx::query(
+            "INSERT INTO inventory_scan_attempts(campaign_id,legal_entity_id,client_event_id,raw_identifier,asset_id,scan_status,observed_branch_id,observed_custodian_user_id,scanned_by) VALUES($1,$2,'bad-custodian','SCOPE-001',$3,'captured',$4,$5,$6)",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(branch_a)
+        .bind(user_b)
+        .bind(user_a)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_observed_custodian.is_err());
+
+        let mismatched_location = sqlx::query(
+            "INSERT INTO inventory_scan_attempts(campaign_id,legal_entity_id,client_event_id,raw_identifier,asset_id,scan_status,observed_branch_id,observed_location_id,scanned_by) VALUES($1,$2,'bad-location','SCOPE-001',$3,'captured',$4,$5,$6)",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .bind(branch_a)
+        .bind(location_b)
+        .bind(user_a)
+        .execute(&pool)
+        .await;
+        assert!(mismatched_location.is_err());
+
+        let discrepancy: Uuid = sqlx::query_scalar(
+            "INSERT INTO inventory_discrepancies(campaign_id,legal_entity_id,asset_id,discrepancy_type) VALUES($1,$2,$3,'missing') RETURNING id",
+        )
+        .bind(campaign_a)
+        .bind(entity_a)
+        .bind(asset_a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let cross_entity_resolver = sqlx::query(
+            "INSERT INTO inventory_discrepancy_resolutions(discrepancy_id,legal_entity_id,resolution,reason,resolved_by) VALUES($1,$2,'confirmed','Cross entity resolver',$3)",
+        )
+        .bind(discrepancy)
+        .bind(entity_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await;
+        assert!(cross_entity_resolver.is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod origin_security_tests {
+    use super::*;
+    use axum::http::header;
+
+    fn assert_forbidden<T>(result: Result<T, ApiError>) {
+        assert!(matches!(result, Err(ApiError::Forbidden)));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn all_inventory_mutations_reject_missing_and_untrusted_origins(pool: sqlx::PgPool) {
+        let state = AppState {
+            pool,
+            cookie_secure: false,
+            web_origin: "https://app.example".into(),
+        };
+        let missing = HeaderMap::new();
+
+        assert_forbidden(
+            assign_custody(
+                State(state.clone()),
+                missing.clone(),
+                Path(Uuid::nil()),
+                Json(CustodyInput {
+                    legal_entity_id: Uuid::nil(),
+                    custodian_user_id: None,
+                    effective_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                    reason: "Origin security test".into(),
+                    evidence_reference: None,
+                }),
+            )
+            .await,
+        );
+        assert_forbidden(
+            create_identifier(
+                State(state.clone()),
+                missing.clone(),
+                Path(Uuid::nil()),
+                Json(IdentifierInput {
+                    legal_entity_id: Uuid::nil(),
+                    identifier_type: "qr".into(),
+                }),
+            )
+            .await,
+        );
+        assert_forbidden(
+            create_campaign(
+                State(state.clone()),
+                missing.clone(),
+                Json(CampaignInput {
+                    legal_entity_id: Uuid::nil(),
+                    code: "ORIGIN".into(),
+                    name: "Origin security test".into(),
+                    branch_id: Uuid::nil(),
+                    location_id: None,
+                    category_id: None,
+                }),
+            )
+            .await,
+        );
+        assert_forbidden(start_campaign(
+            State(state.clone()),
+            missing.clone(),
+            Path(Uuid::nil()),
+        )
+        .await);
+        assert_forbidden(
+            capture_scan(
+                State(state.clone()),
+                missing.clone(),
+                Path(Uuid::nil()),
+                Json(ScanInput {
+                    client_event_id: "origin-test".into(),
+                    raw_identifier: "ORIGIN-TEST".into(),
+                    observed_branch_id: None,
+                    observed_location_id: None,
+                    observed_custodian_user_id: None,
+                    note: None,
+                }),
+            )
+            .await,
+        );
+        assert_forbidden(complete_campaign(
+            State(state.clone()),
+            missing.clone(),
+            Path(Uuid::nil()),
+        )
+        .await);
+        assert_forbidden(
+            resolve_discrepancy(
+                State(state.clone()),
+                missing,
+                Path(Uuid::nil()),
+                Json(ResolutionInput {
+                    resolution: "verified".into(),
+                    reason: "Origin security test".into(),
+                    evidence_reference: None,
+                }),
+            )
+            .await,
+        );
+
+        let mut untrusted = HeaderMap::new();
+        untrusted.insert(header::ORIGIN, "https://attacker.example".parse().unwrap());
+        assert_forbidden(
+            assign_custody(
+                State(state),
+                untrusted,
+                Path(Uuid::nil()),
+                Json(CustodyInput {
+                    legal_entity_id: Uuid::nil(),
+                    custodian_user_id: None,
+                    effective_date: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                    reason: "Untrusted origin test".into(),
+                    evidence_reference: None,
+                }),
+            )
+            .await,
+        );
     }
 }
