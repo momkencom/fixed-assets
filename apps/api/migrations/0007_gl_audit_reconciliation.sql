@@ -149,16 +149,6 @@ CREATE TABLE reconciliation_lines (
  UNIQUE(run_id,account_id)
 );
 
-ALTER TABLE inventory_discrepancies ADD CONSTRAINT inventory_discrepancies_id_entity_unique UNIQUE(id,legal_entity_id);
-ALTER TABLE inventory_discrepancy_resolutions ADD COLUMN legal_entity_id UUID;
-UPDATE inventory_discrepancy_resolutions r SET legal_entity_id=d.legal_entity_id
-FROM inventory_discrepancies d WHERE d.id=r.discrepancy_id;
-ALTER TABLE inventory_discrepancy_resolutions ALTER COLUMN legal_entity_id SET NOT NULL;
-ALTER TABLE inventory_discrepancy_resolutions
- ADD CONSTRAINT inventory_resolution_discrepancy_scope_fk
- FOREIGN KEY(discrepancy_id,legal_entity_id) REFERENCES inventory_discrepancies(id,legal_entity_id) ON DELETE RESTRICT,
- ADD CONSTRAINT inventory_resolution_entity_fk FOREIGN KEY(legal_entity_id) REFERENCES legal_entities(id) ON DELETE RESTRICT;
-
 CREATE TABLE audit_events (
  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
  legal_entity_id UUID NOT NULL REFERENCES legal_entities(id) ON DELETE RESTRICT,
@@ -174,6 +164,45 @@ CREATE TABLE audit_events (
 );
 CREATE INDEX audit_events_entity_time_idx ON audit_events(legal_entity_id,occurred_at DESC);
 CREATE INDEX audit_events_object_idx ON audit_events(legal_entity_id,object_type,object_id,occurred_at DESC);
+
+-- Keep audit actors and lifecycle operators scoped to the legal entity they act for.
+ALTER TABLE inventory_campaigns
+ ADD CONSTRAINT inventory_campaign_started_by_entity_fk
+   FOREIGN KEY(started_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT,
+ ADD CONSTRAINT inventory_campaign_completed_by_entity_fk
+   FOREIGN KEY(completed_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+ALTER TABLE gl_accounts
+ ADD CONSTRAINT gl_accounts_creator_entity_fk
+   FOREIGN KEY(created_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+ALTER TABLE asset_gl_mappings
+ ADD CONSTRAINT asset_gl_mappings_creator_entity_fk
+   FOREIGN KEY(created_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+ALTER TABLE asset_lifecycle_events
+ ADD CONSTRAINT lifecycle_event_creator_entity_fk
+   FOREIGN KEY(created_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT,
+ ADD CONSTRAINT lifecycle_event_poster_entity_fk
+   FOREIGN KEY(posted_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+ALTER TABLE depreciation_runs
+ ADD CONSTRAINT depreciation_run_creator_entity_fk
+   FOREIGN KEY(created_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT,
+ ADD CONSTRAINT depreciation_run_poster_entity_fk
+   FOREIGN KEY(posted_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+ALTER TABLE journal_batches
+ ADD CONSTRAINT journal_batch_creator_entity_fk
+   FOREIGN KEY(created_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT,
+ ADD CONSTRAINT journal_batch_exporter_entity_fk
+   FOREIGN KEY(exported_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+ALTER TABLE gl_balance_imports
+ ADD CONSTRAINT gl_balance_importer_entity_fk
+   FOREIGN KEY(imported_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+ALTER TABLE reconciliation_runs
+ ADD CONSTRAINT reconciliation_creator_entity_fk
+   FOREIGN KEY(created_by,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+ALTER TABLE audit_events
+ ADD CONSTRAINT audit_event_actor_entity_fk
+   FOREIGN KEY(actor_id,legal_entity_id) REFERENCES user_legal_entities(user_id,legal_entity_id) ON DELETE RESTRICT;
+
+
 
 CREATE FUNCTION capture_asset_audit_event() RETURNS trigger
 LANGUAGE plpgsql AS $$
