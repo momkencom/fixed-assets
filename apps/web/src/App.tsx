@@ -1,12 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Building2, CalendarDays, Languages, LockKeyhole, LogOut, ShieldCheck, Users, Search, Upload, Package } from "lucide-react";
+import AccountingWorkspace from "./AccountingWorkspace";
+import LifecycleWorkspace from "./LifecycleWorkspace";
+import ControlWorkspace from "./ControlWorkspace";
 
 type User = { id: string; username: string; permissions: string[] };
 type Entity = { id: string; code: string; name: string; functional_currency: string };
 type Branch = { id: string; legal_entity_id: string; code: string; name: string };
 type Period = { id: string; legal_entity_id: string; code: string; starts_on: string; ends_on: string; status: string };
 type AssetCategory = { id: string; legal_entity_id: string; code: string; name: string; default_useful_life_months: number };
-type Asset = { id: string; asset_tag: string; name: string; category_code: string; serial_number: string | null; acquisition_cost: string; status: string; useful_life_months: number };
+type Asset = { id: string; asset_tag: string; name: string; category_code: string; serial_number: string | null; acquisition_cost: string; residual_value: string; in_service_date: string; status: string; useful_life_months: number };
 type ImportPreview = { batch_id: string; total_rows: number; accepted_rows: number; rejected_rows: number; rows: { row_number: number; status: string; errors: string[]; asset_tag: string | null; name: string | null }[] };
 const api = import.meta.env.VITE_API_URL ?? "";
 
@@ -29,6 +32,7 @@ export default function App() {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [english, setEnglish] = useState(false);
+  const [activeSection, setActiveSection] = useState(window.location.hash || "#overview");
   const [entities, setEntities] = useState<Entity[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [periods, setPeriods] = useState<Period[]>([]);
@@ -93,12 +97,18 @@ export default function App() {
   }
 
   useEffect(() => {
+    const syncActiveSection = () => setActiveSection(window.location.hash || "#overview");
+    window.addEventListener("hashchange", syncActiveSection);
+    return () => window.removeEventListener("hashchange", syncActiveSection);
+  }, []);
+
+  useEffect(() => {
     request<User>("/api/auth/me").then(setUser).catch(() => setUser(null));
   }, []);
 
   useEffect(() => {
     if (user) refreshWorkspace().catch((cause) => setError(cause instanceof Error ? cause.message : "Unable to load workspace"));
-  }, [user]);
+  }, [user, selectedEntity]);
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -151,6 +161,14 @@ export default function App() {
         <a className="brand" href="/" aria-label="Momken Fixed Assets home">
           <span className="brand-mark">M</span><span>Momken <b>Fixed Assets</b></span>
         </a>
+        {user && entities.length > 0 && (
+          <label className="entity-context">
+            <span>{t("الكيان النشط", "Active entity")}</span>
+            <select aria-label={t("اختيار الكيان النشط", "Select active entity")} value={selectedEntity} onChange={event => setSelectedEntity(event.target.value)}>
+              {entities.map(entity => <option key={entity.id} value={entity.id}>{entity.code} — {entity.name}</option>)}
+            </select>
+          </label>
+        )}
         <button className="language-button" onClick={() => setEnglish(!english)} aria-label={t("تغيير اللغة إلى الإنجليزية", "Switch language to Arabic")}>
           <Languages size={17} />{english ? "العربية" : "English"}
         </button>
@@ -183,7 +201,17 @@ export default function App() {
         </section>
       ) : (
         <section className="dashboard">
-          <div className="welcome">
+          <aside className="workspace-sidebar" aria-label={t("التنقل الرئيسي","Main navigation")}>
+            <div className="sidebar-caption">{t("مساحة العمل","WORKSPACE")}</div>
+            <a href="#overview" className={`nav-link${activeSection === "#overview" ? " active" : ""}`} aria-current={activeSection === "#overview" ? "page" : undefined}><Building2 size={17}/>{t("نظرة عامة","Overview")}</a>
+            {can("assets:read") && <a href="#assets" className={`nav-link${activeSection === "#assets" ? " active" : ""}`} aria-current={activeSection === "#assets" ? "page" : undefined}><Package size={17}/>{t("سجل الأصول","Asset register")}</a>}
+            {can("accounting:read") && <a href="#accounting" className={`nav-link${activeSection === "#accounting" ? " active" : ""}`} aria-current={activeSection === "#accounting" ? "page" : undefined}><CalendarDays size={17}/>{t("المحاسبة والإهلاك","Accounting & depreciation")}</a>}
+            {can("lifecycle:read") && <a href="#lifecycle" className={`nav-link${activeSection === "#lifecycle" ? " active" : ""}`} aria-current={activeSection === "#lifecycle" ? "page" : undefined}><ShieldCheck size={17}/>{t("دورة حياة الأصل","Asset lifecycle")}</a>}
+            {(can("inventory:read") || can("inventory:write") || can("gl:read") || can("gl:write") || can("reconciliation:write") || can("audit:read")) && <a href="#controls" className={`nav-link${activeSection === "#controls" ? " active" : ""}`} aria-current={activeSection === "#controls" ? "page" : undefined}><ShieldCheck size={17}/>{t("العهد والتسويات","Controls & reconciliation")}</a>}
+            {(can("organization:write") || can("users:write") || can("periods:write")) && <a href="#administration" className={`nav-link${activeSection === "#administration" ? " active" : ""}`} aria-current={activeSection === "#administration" ? "page" : undefined}><Users size={17}/>{t("الإدارة","Administration")}</a>}
+            <div className="sidebar-footer"><span className="online-dot"/>{t("اتصال آمن","Secure session")}</div>
+          </aside>
+          <div className="welcome" id="overview">
             <div><span className="eyebrow">{t("مساحة العمل", "WORKSPACE")}</span><h1>{t("مرحباً، ", "Welcome, ")}{user.username}</h1><p>{t("تم تسجيل الدخول بنجاح إلى منظومة الأصول.", "You are signed in to the fixed-assets workspace.")}</p></div>
             <button className="secondary-button" onClick={() => void signOut()}><LogOut size={16} />{t("تسجيل الخروج", "Sign out")}</button>
           </div>
@@ -195,7 +223,7 @@ export default function App() {
             <article><CalendarDays /><h3>{t("الفترات المحاسبية", "Accounting periods")}</h3><p>{t("إدارة فتح وإغلاق الفترات", "Manage period opening and closing")}</p></article>
           </div>
 
-          <div className="admin-grid">
+          <div className="admin-grid" id="administration">
             {can("organization:write") && (
               <form className="admin-card" onSubmit={e => submitAction(e, async () => {
                 await request<Entity>("/api/admin/legal-entities", { method: "POST", body: JSON.stringify({ code: entityCode, name: entityName, functional_currency: currency }) });
@@ -262,7 +290,7 @@ export default function App() {
 
 
           {can("assets:read") && (
-            <section className="asset-workspace">
+            <section className="asset-workspace" id="assets">
               <div className="section-heading"><div><span className="eyebrow">{t("إدارة الأصول", "ASSET MANAGEMENT")}</span><h2><Package size={20} />{t("سجل الأصول الثابتة", "Fixed asset register")}</h2></div></div>
               {can("assets:write") && (
                 <form className="asset-form" onSubmit={e => submitAction(e, async () => {
@@ -312,12 +340,16 @@ export default function App() {
               <form className="asset-search" onSubmit={e=>{e.preventDefault();setAssetPage(1);void runAction(async()=>{const page=await request<{items:Asset[];total:number}>("/api/assets?legal_entity_id="+selectedEntity+"&page="+assetPage+"&page_size=25&branch_id="+assetBranchFilter+"&category_id="+assetCategoryFilter+"&status="+assetStatusFilter+"&search="+encodeURIComponent(assetSearch));setAssetRows(page.items);setAssetTotal(page.total);});}}>
                 <Search size={18}/><select aria-label={t("الفرع","Branch filter")} value={assetBranchFilter} onChange={e=>setAssetBranchFilter(e.target.value)}><option value="">{t("كل الفروع","All branches")}</option>{branches.filter(x=>x.legal_entity_id===selectedEntity).map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select><select aria-label={t("التصنيف","Category filter")} value={assetCategoryFilter} onChange={e=>setAssetCategoryFilter(e.target.value)}><option value="">{t("كل التصنيفات","All categories")}</option>{assetCategories.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select><select aria-label={t("الحالة","Status filter")} value={assetStatusFilter} onChange={e=>setAssetStatusFilter(e.target.value)}><option value="">{t("كل الحالات","All statuses")}</option><option value="active">active</option><option value="in_storage">in_storage</option><option value="retired">retired</option></select><input value={assetSearch} onChange={e=>setAssetSearch(e.target.value)} placeholder={t("ابحث بالرقم أو الاسم أو الرقم التسلسلي أو التصنيف","Search tag, name, serial or category")}/><button className="secondary-button">{t("بحث","Search")}</button>
               </form>
-              <div className="asset-table-wrap"><table className="asset-table"><thead><tr><th>{t("رقم الأصل","Asset tag")}</th><th>{t("الاسم","Name")}</th><th>{t("التصنيف","Category")}</th><th>{t("التكلفة","Cost")}</th><th>{t("العمر بالأشهر","Life (months)")}</th><th>{t("الحالة","Status")}</th></tr></thead><tbody>{assetRows.map(x=><tr key={x.id}><td>{x.asset_tag}</td><td>{x.name}</td><td>{x.category_code}</td><td>{x.acquisition_cost}</td><td>{x.useful_life_months}</td><td>{x.status}</td></tr>)}{!assetRows.length&&<tr><td colSpan={6}>{t("لا توجد أصول مطابقة.","No matching assets.")}</td></tr>}</tbody></table></div>
+              <div className="asset-table-wrap"><table className="asset-table" aria-label={t("جدول سجل الأصول", "Asset register table")}><thead><tr><th scope="col">{t("رقم الأصل","Asset tag")}</th><th scope="col">{t("الاسم","Name")}</th><th scope="col">{t("التصنيف","Category")}</th><th scope="col">{t("التكلفة","Cost")}</th><th scope="col">{t("العمر بالأشهر","Life (months)")}</th><th scope="col">{t("الحالة","Status")}</th></tr></thead><tbody>{assetRows.map(x=><tr key={x.id}><td>{x.asset_tag}</td><td>{x.name}</td><td>{x.category_code}</td><td>{x.acquisition_cost}</td><td>{x.useful_life_months}</td><td>{x.status}</td></tr>)}{!assetRows.length&&<tr><td colSpan={6}>{t("لا توجد أصول مطابقة.","No matching assets.")}</td></tr>}</tbody></table></div>
               <div className="asset-pagination"><span>{t("إجمالي السجلات: ","Total records: ")}{assetTotal}</span><button className="secondary-button" disabled={assetPage<=1} onClick={()=>{const next=assetPage-1;setAssetPage(next);void runAction(async()=>{const p=await request<{items:Asset[];total:number}>("/api/assets?legal_entity_id="+selectedEntity+"&page="+next+"&page_size=25&branch_id="+assetBranchFilter+"&status="+assetStatusFilter+"&search="+encodeURIComponent(assetSearch));setAssetRows(p.items);setAssetTotal(p.total);});}}>{t("السابق","Previous")}</button><span>{assetPage}</span><button className="secondary-button" disabled={assetPage*25>=assetTotal} onClick={()=>{const next=assetPage+1;setAssetPage(next);void runAction(async()=>{const p=await request<{items:Asset[];total:number}>("/api/assets?legal_entity_id="+selectedEntity+"&page="+next+"&page_size=25&branch_id="+assetBranchFilter+"&status="+assetStatusFilter+"&search="+encodeURIComponent(assetSearch));setAssetRows(p.items);setAssetTotal(p.total);});}}>{t("التالي","Next")}</button></div>
               {importPreview && <div className="import-preview"><h3>{t("نتيجة المعاينة","Import preview")} · {importPreview.total_rows}</h3><p>{t("مقبول: ","Accepted: ")}{importPreview.accepted_rows} · {t("مرفوض: ","Rejected: ")}{importPreview.rejected_rows}</p><div className="import-errors">{importPreview.rows.filter(x=>x.status==="rejected").slice(0,10).map(x=><p key={x.row_number}>{t("السطر ","Row ")}{x.row_number}: {x.errors.join("، ")}</p>)}</div><button className="primary-button" disabled={!importPreview.accepted_rows} onClick={()=>void runAction(async()=>{const summary=await request<{created_count:number;skipped_count:number;rejected_count:number}>("/api/imports/assets/"+importPreview.batch_id+"/confirm",{method:"POST"});setImportSummary(summary);setImportPreview(null);await refreshWorkspace();})}>{t("اعتماد السجلات المقبولة","Confirm accepted rows")}</button></div>}
               {importSummary&&<p className="success">{t("تم الاستيراد: ","Imported: ")}{importSummary.created_count} · {t("متجاوز: ","Skipped: ")}{importSummary.skipped_count} · {t("مرفوض: ","Rejected: ")}{importSummary.rejected_count}</p>}
             </section>
           )}
+
+          <AccountingWorkspace entityId={selectedEntity} periods={periods} assets={assetRows} permissions={user.permissions} english={english} />
+          <LifecycleWorkspace entityId={selectedEntity} periods={periods} branches={branches} assets={assetRows} permissions={user.permissions} currentUserId={user.id} english={english} />
+          <ControlWorkspace entityId={selectedEntity} branches={branches} periods={periods} assets={assetRows} permissions={user.permissions} english={english} />
 
           <div className="data-grid">
             <section className="data-card"><h2>{t("الكيانات القانونية", "Legal entities")}</h2>{entities.length ? entities.map(x => <div className="data-row" key={x.id}><b>{x.code}</b><span>{x.name}</span><small>{x.functional_currency}</small></div>) : <p>{t("لا توجد كيانات متاحة.", "No entities available.")}</p>}</section>

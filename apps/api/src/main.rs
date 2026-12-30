@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/api/accounting/books/{id}/policies",
-            post(accounting::create_policy),
+            get(accounting::list_policies).post(accounting::create_policy),
         )
         .route(
             "/api/accounting/books/{id}/assets",

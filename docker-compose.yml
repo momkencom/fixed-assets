@@ -3,32 +3,45 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: fixed_assets
-      POSTGRES_USER: fixed_assets
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-development-only}
-    ports: ["5432:5432"]
-    volumes: [postgres_data:/var/lib/postgresql/data]
+      POSTGRES_USER: ${SERVICE_USER_POSTGRES}
+      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_64_POSTGRES}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    expose:
+      - "5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U fixed_assets -d fixed_assets"]
+      test: ["CMD-SHELL", "pg_isready -U ${SERVICE_USER_POSTGRES} -d fixed_assets"]
       interval: 5s
       timeout: 5s
       retries: 10
+    restart: unless-stopped
+
   api:
     build: ./apps/api
     environment:
-      DATABASE_URL: postgres://fixed_assets:${POSTGRES_PASSWORD:-local-development-only}@postgres:5432/fixed_assets
+      DATABASE_URL: postgres://${SERVICE_USER_POSTGRES}:${SERVICE_PASSWORD_64_POSTGRES}@postgres:5432/fixed_assets
       API_PORT: 8080
-      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:5173}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
-      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-}
-      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
-    ports: ["8080:8080"]
+      WEB_ORIGIN: https://fa.momken.com
+      COOKIE_SECURE: "true"
+      BOOTSTRAP_ADMIN_USERNAME: ${SERVICE_USER_ADMIN}
+      BOOTSTRAP_ADMIN_PASSWORD: ${SERVICE_PASSWORD_64_ADMIN}
+    expose:
+      - "8080"
     depends_on:
-      postgres: { condition: service_healthy }
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
   web:
     build:
       context: ./apps/web
-      args: { VITE_API_URL: ${VITE_API_URL:-http://localhost:8080} }
-    ports: ["5173:80"]
-    depends_on: [api]
+      args:
+        VITE_API_URL: ""
+    expose:
+      - "80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
 volumes:
   postgres_data:

@@ -84,6 +84,21 @@ pub struct Policy {
     pub rounding_scale: i16,
     pub effective_from: NaiveDate,
 }
+pub async fn list_policies(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(book_id): Path<Uuid>,
+) -> Result<Json<Vec<Policy>>, ApiError> {
+    let actor = require_permission(&s, &h, Some("accounting:read")).await?;
+    let rows = sqlx::query_as::<_, Policy>(
+        "SELECT p.id,p.accounting_book_id,p.version,p.method,p.convention,p.rounding_scale,p.effective_from FROM depreciation_policies p JOIN accounting_books b ON b.id=p.accounting_book_id JOIN user_legal_entities ue ON ue.legal_entity_id=b.legal_entity_id WHERE b.id=$1 AND ue.user_id=$2 ORDER BY p.version DESC",
+    )
+    .bind(book_id)
+    .bind(actor.id)
+    .fetch_all(&s.pool)
+    .await?;
+    Ok(Json(rows))
+}
 pub async fn create_policy(
     State(s): State<AppState>,
     h: HeaderMap,
@@ -1472,5 +1487,41 @@ mod posting_database_tests {
                 .await
                 .unwrap();
         assert_eq!(posted_count, 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn policy_listing_is_entity_scoped_and_orders_latest_version_first(pool: PgPool) {
+        let (state, headers, run_id, _other_run, _period) = posting_fixture(pool).await;
+        let book_id: Uuid =
+            sqlx::query_scalar("SELECT accounting_book_id FROM depreciation_runs WHERE id=$1")
+                .bind(run_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+
+        for version in [1, 2] {
+            let policy = create_policy(
+                State(state.clone()),
+                headers.clone(),
+                Path(book_id),
+                Json(PolicyInput {
+                    version,
+                    convention: Some("full_month".into()),
+                    rounding_scale: Some(2),
+                    effective_from: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(policy.0.version, version);
+        }
+
+        let listed = list_policies(State(state), headers, Path(book_id))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].version, 2);
+        assert_eq!(listed[1].version, 1);
     }
 }
