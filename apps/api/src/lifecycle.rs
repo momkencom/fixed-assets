@@ -420,10 +420,37 @@ pub async fn post_event(
     }
     if event_type == "reversal" {
         let original_id = reversal_of.ok_or(ApiError::Internal)?;
-        sqlx::query("SELECT id FROM asset_lifecycle_events WHERE id=$1 AND legal_entity_id=$2 AND status='posted' FOR UPDATE")
-            .bind(original_id).bind(entity).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
-        let already_reversed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE reversal_of=$1 AND status='posted')")
-            .bind(original_id).fetch_one(&mut *tx).await?;
+        let (original_type, original_effective_date) = sqlx::query_as::<_, (String, NaiveDate)>(
+            "SELECT event_type,effective_date FROM asset_lifecycle_events WHERE id=$1 AND legal_entity_id=$2 AND status='posted' FOR UPDATE",
+        )
+        .bind(original_id)
+        .bind(entity)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+        if original_type != "transfer" {
+            let depreciation_posted_after_original: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM depreciation_run_lines l JOIN depreciation_runs r ON r.id=l.run_id AND r.status='posted' JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE l.asset_id=$1 AND p.ends_on >= $2 AND p.ends_on < $3)",
+            )
+            .bind(asset_id)
+            .bind(original_effective_date)
+            .bind(effective_date)
+            .fetch_one(&mut *tx)
+            .await?;
+            if depreciation_posted_after_original {
+                return Err(ApiError::Validation(
+                    "a cost-affecting lifecycle event cannot be reversed after a later depreciation run has posted; create a current-period correcting transaction instead".into(),
+                ));
+            }
+        }
+
+        let already_reversed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE reversal_of=$1 AND status='posted')",
+        )
+        .bind(original_id)
+        .fetch_one(&mut *tx)
+        .await?;
         if already_reversed {
             return Err(ApiError::Validation(
                 "the original lifecycle event already has a posted reversal".into(),
