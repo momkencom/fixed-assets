@@ -420,10 +420,37 @@ pub async fn post_event(
     }
     if event_type == "reversal" {
         let original_id = reversal_of.ok_or(ApiError::Internal)?;
-        sqlx::query("SELECT id FROM asset_lifecycle_events WHERE id=$1 AND legal_entity_id=$2 AND status='posted' FOR UPDATE")
-            .bind(original_id).bind(entity).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
-        let already_reversed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE reversal_of=$1 AND status='posted')")
-            .bind(original_id).fetch_one(&mut *tx).await?;
+        let (original_type, original_effective_date) = sqlx::query_as::<_, (String, NaiveDate)>(
+            "SELECT event_type,effective_date FROM asset_lifecycle_events WHERE id=$1 AND legal_entity_id=$2 AND status='posted' FOR UPDATE",
+        )
+        .bind(original_id)
+        .bind(entity)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+        if original_type != "transfer" {
+            let depreciation_posted_after_original: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM depreciation_run_lines l JOIN depreciation_runs r ON r.id=l.run_id AND r.status='posted' JOIN accounting_periods p ON p.id=r.accounting_period_id WHERE l.asset_id=$1 AND p.ends_on >= $2 AND p.ends_on < $3)",
+            )
+            .bind(asset_id)
+            .bind(original_effective_date)
+            .bind(effective_date)
+            .fetch_one(&mut *tx)
+            .await?;
+            if depreciation_posted_after_original {
+                return Err(ApiError::Validation(
+                    "a cost-affecting lifecycle event cannot be reversed after a later depreciation run has posted; create a current-period correcting transaction instead".into(),
+                ));
+            }
+        }
+
+        let already_reversed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM asset_lifecycle_events WHERE reversal_of=$1 AND status='posted')",
+        )
+        .bind(original_id)
+        .fetch_one(&mut *tx)
+        .await?;
         if already_reversed {
             return Err(ApiError::Validation(
                 "the original lifecycle event already has a posted reversal".into(),
@@ -1053,5 +1080,260 @@ mod database_tests {
                 .await
                 .unwrap();
         assert_eq!(event_count, 5);
+    }
+}
+
+#[cfg(test)]
+mod reversal_guard_tests {
+    use super::*;
+    use axum::http::header;
+    use chrono::Utc;
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn cost_affecting_event_cannot_be_reversed_after_depreciation_was_posted(pool: PgPool) {
+        let actor: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
+        )
+        .bind(format!("reversal_actor_{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let approver: Uuid = sqlx::query_scalar(
+            "INSERT INTO users(username,password_hash) VALUES($1,'unused') RETURNING id",
+        )
+        .bind(format!("reversal_approver_{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='asset_accountant'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for user in [actor, approver] {
+            sqlx::query("INSERT INTO user_roles(user_id,role_id) VALUES($1,$2)")
+                .bind(user)
+                .bind(role)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let entity: Uuid = sqlx::query_scalar(
+            "INSERT INTO legal_entities(code,name) VALUES($1,'Reversal Guard Entity') RETURNING id",
+        )
+        .bind(format!("REV{}", &Uuid::new_v4().simple().to_string()[..16]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for user in [actor, approver] {
+            sqlx::query("INSERT INTO user_legal_entities(user_id,legal_entity_id) VALUES($1,$2)")
+                .bind(user)
+                .bind(entity)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let branch: Uuid = sqlx::query_scalar(
+            "INSERT INTO branches(legal_entity_id,code,name) VALUES($1,'HQ','Head Office') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let category: Uuid = sqlx::query_scalar(
+            "INSERT INTO asset_categories(legal_entity_id,code,name,default_useful_life_months) VALUES($1,'EQUIP','Equipment',12) RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let asset: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets(legal_entity_id,category_id,branch_id,asset_tag,name,acquisition_date,in_service_date,acquisition_cost,residual_value,useful_life_months,created_by) VALUES($1,$2,$3,'REV-001','Reversal test asset','2025-01-01','2025-01-01',1200,0,12,$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(category)
+        .bind(branch)
+        .bind(actor)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let book: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_books(legal_entity_id,code,name,currency) VALUES($1,'FIN','Financial','YER') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let policy: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_policies(accounting_book_id,version,effective_from,created_by) VALUES($1,1,'2025-01-01',$2) RETURNING id",
+        )
+        .bind(book)
+        .bind(actor)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO asset_book_balances(legal_entity_id,asset_id,accounting_book_id,policy_id,acquisition_cost,residual_value,useful_life_months,in_service_date) VALUES($1,$2,$3,$4,1200,0,12,'2025-01-01')",
+        )
+        .bind(entity)
+        .bind(asset)
+        .bind(book)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let jan: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2025-01','2025-01-01','2025-01-31') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let feb: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2025-02','2025-02-01','2025-02-28') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mar: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounting_periods(legal_entity_id,code,starts_on,ends_on) VALUES($1,'2025-03','2025-03-01','2025-03-31') RETURNING id",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let session = |token: &str| {
+            Sha256::digest(token.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let actor_token = format!("actor-{}", Uuid::new_v4());
+        let approver_token = format!("approver-{}", Uuid::new_v4());
+        for (user, token) in [
+            (actor, actor_token.as_str()),
+            (approver, approver_token.as_str()),
+        ] {
+            sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+                .bind(user)
+                .bind(session(token))
+                .bind(Utc::now() + chrono::Duration::hours(1))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let state = AppState {
+            pool,
+            cookie_secure: false,
+            web_origin: "https://app.example".into(),
+        };
+        let mut actor_headers = HeaderMap::new();
+        actor_headers.insert(
+            header::COOKIE,
+            format!("momken_session={actor_token}").parse().unwrap(),
+        );
+        actor_headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+        let mut approver_headers = HeaderMap::new();
+        approver_headers.insert(
+            header::COOKIE,
+            format!("momken_session={approver_token}").parse().unwrap(),
+        );
+        approver_headers.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+
+        let original = create_event(
+            State(state.clone()),
+            actor_headers.clone(),
+            Path(asset),
+            Json(LifecycleInput {
+                event_type: "capitalization".into(),
+                accounting_period_id: jan,
+                effective_date: NaiveDate::from_ymd_opt(2025, 1, 15).unwrap(),
+                idempotency_key: "capitalization-before-depreciation".into(),
+                reason: "Additional component".into(),
+                source_reference: None,
+                amount: Some("200".into()),
+                proceeds: None,
+                disposal_percent: None,
+                destination_branch_id: None,
+                destination_location_id: None,
+                reversal_of: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let _posted_original = post_event(
+            State(state.clone()),
+            approver_headers.clone(),
+            Path(original.id),
+        )
+        .await
+        .unwrap();
+
+        let run: Uuid = sqlx::query_scalar(
+            "INSERT INTO depreciation_runs(legal_entity_id,accounting_book_id,accounting_period_id,idempotency_key,currency,total_depreciation,asset_count,snapshot,created_by) VALUES($1,$2,$3,'february-depreciation','YER',100,1,'{}',$4) RETURNING id",
+        )
+        .bind(entity)
+        .bind(book)
+        .bind(feb)
+        .bind(actor)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO depreciation_run_lines(run_id,accounting_book_id,legal_entity_id,asset_id,policy_id,period_start,period_end,opening_accumulated_depreciation,depreciation_amount,closing_accumulated_depreciation,calculation_snapshot) VALUES($1,$2,$3,$4,$5,'2025-02-01','2025-02-28',0,100,100,'{}')",
+        )
+        .bind(run)
+        .bind(book)
+        .bind(entity)
+        .bind(asset)
+        .bind(policy)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE depreciation_runs SET status='posted',posted_by=$2,posted_at=NOW() WHERE id=$1",
+        )
+        .bind(run)
+        .bind(approver)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let reversal = create_event(
+            State(state.clone()),
+            actor_headers,
+            Path(asset),
+            Json(LifecycleInput {
+                event_type: "reversal".into(),
+                accounting_period_id: mar,
+                effective_date: NaiveDate::from_ymd_opt(2025, 3, 10).unwrap(),
+                idempotency_key: "reverse-capitalization-after-depreciation".into(),
+                reason: "Correct capitalization".into(),
+                source_reference: None,
+                amount: None,
+                proceeds: None,
+                disposal_percent: None,
+                destination_branch_id: None,
+                destination_location_id: None,
+                reversal_of: Some(original.id),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let result = post_event(State(state), approver_headers, Path(reversal.id)).await;
+        assert!(
+            result.is_err(),
+            "a cost-affecting lifecycle event must not be reversed after a later depreciation run has posted"
+        );
     }
 }
