@@ -46,6 +46,20 @@ Or run the complete stack with `docker compose up --build`. The bootstrap admini
 
 Administration endpoints require an active session and explicit permission. Default roles: `administrator`, `asset_accountant`, `branch_officer`, `auditor`. User access to entities is explicitly assigned and checked server-side. Mutating API calls require an `Origin` header matching `WEB_ORIGIN`.
 
+
+## Accounting books and depreciation (Issue #4)
+
+The first accounting iteration adds entity-scoped financial, management and tax books; versioned straight-line depreciation policies; asset-to-book opening balances; deterministic monthly schedule previews; and idempotent preview/post runs. Policies support `full_month`, `next_month` and `daily_prorata` conventions with configurable decimal rounding (0–4 places). A posted run stores immutable input and calculation snapshots and records per-asset opening, period and closing accumulated depreciation. Closed accounting periods reject posting.
+
+API:
+- `GET|POST /api/accounting/books`
+- `POST /api/accounting/books/{id}/policies`
+- `POST /api/accounting/books/{id}/assets`
+- `POST /api/depreciation/runs/preview` (book, open period and idempotency key)
+- `POST /api/depreciation/runs/{id}/post` (same idempotency key)
+
+This iteration intentionally does not generate general-ledger journals, support declining-balance or units-of-production methods, or claim IFRS/local tax compliance. Policy interpretation and book setup require accountant approval. Depreciation run posting records the approved calculation snapshot; journal integration is Issue #7.
+
 ## Security and readiness
 
 Passwords use Argon2id. Random session tokens are stored only as SHA-256 hashes. Cookies are HttpOnly and SameSite=Lax; enable `COOKIE_SECURE=true` behind HTTPS. Configure CORS narrowly. Before production, add rate limiting, password reset/rotation, session revocation UI, backup/restore drills and an independent security review.
