@@ -126,7 +126,7 @@ export default function AccountingWorkspace({ entityId, periods, assets, permiss
   if (!canRead && !canWrite) return null;
 
   return (
-    <section className="operations-workspace">
+    <section className="operations-workspace" id="accounting">
       <div className="section-heading">
         <div><span className="eyebrow">{t("المحاسبة والإهلاك", "ACCOUNTING & DEPRECIATION")}</span><h2><Calculator size={20} />{t("دفاتر الأصول وتشغيل الإهلاك", "Asset books & depreciation runs")}</h2></div>
         <button className="secondary-button" type="button" onClick={() => void action(loadBooks)} disabled={busy}><RefreshCw size={15} />{t("تحديث", "Refresh")}</button>
