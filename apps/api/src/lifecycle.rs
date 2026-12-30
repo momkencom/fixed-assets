@@ -1056,7 +1056,6 @@ mod database_tests {
     }
 }
 
-
 #[cfg(test)]
 mod reversal_guard_tests {
     use super::*;
@@ -1190,16 +1189,17 @@ mod reversal_guard_tests {
         };
         let actor_token = format!("actor-{}", Uuid::new_v4());
         let approver_token = format!("approver-{}", Uuid::new_v4());
-        for (user, token) in [(actor, actor_token.as_str()), (approver, approver_token.as_str())] {
-            sqlx::query(
-                "INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)",
-            )
-            .bind(user)
-            .bind(session(token))
-            .bind(Utc::now() + chrono::Duration::hours(1))
-            .execute(&pool)
-            .await
-            .unwrap();
+        for (user, token) in [
+            (actor, actor_token.as_str()),
+            (approver, approver_token.as_str()),
+        ] {
+            sqlx::query("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)")
+                .bind(user)
+                .bind(session(token))
+                .bind(Utc::now() + chrono::Duration::hours(1))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
 
         let state = AppState {
@@ -1303,12 +1303,7 @@ mod reversal_guard_tests {
         .unwrap()
         .0;
 
-        let result = post_event(
-            State(state),
-            approver_headers,
-            Path(reversal.id),
-        )
-        .await;
+        let result = post_event(State(state), approver_headers, Path(reversal.id)).await;
         assert!(
             result.is_err(),
             "a cost-affecting lifecycle event must not be reversed after a later depreciation run has posted"
